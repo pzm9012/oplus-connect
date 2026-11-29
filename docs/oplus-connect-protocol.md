@@ -1331,29 +1331,26 @@ Rust 侧：`daemon/src/icdf/`（ICDF 帧与 gRPC 消息编解码，剪贴板与�
   SystemUI 日志出现 `recv cmd_server_recv_head … icdfAddNotification`、
   `ServerStream create, streamId 1/3/5`、`writeHeaders`；订阅取消时手机回
   `PC_Synergy-->onConnectCanceled`。
-- 未打通：**通知内容尚未到达 PC**。2026-11-29 晚做了一轮受控实验，结论如下：
-  1. SystemUI 收到订阅后跑一次全量 `syncNotifications`，在
+- 未打通：**通知内容尚未到达 PC**，2026-11-29 做了三轮受控实验：
+  1. 订阅后 SystemUI 跑一次全量 `syncNotifications`。该循环对每条通知单独调用
+     `IcdfNotificationHelper.onAddNotification`，每条都在
      `IcdfBuilder.drawable2Bitmap` 抛
      `IllegalArgumentException: Software rendering doesn't support hardware bitmaps`
-     （该函数用软件 `Canvas` 绘制 `BitmapDrawable`，而系统图标路径给的是硬件
-     Bitmap）。异常穿出 `syncNotifications$1.run`，同一通知会话里之后不再出现
-     `PC_Synergy` 的推送回调，工作 HandlerThread 随该未捕获异常结束。
-  2. 逐个排除验证过：集合里只剩 `com.coloros.oshare` 的常驻通知（图标是
-     `Icon(typ=RESOURCE)`）时仍抛同一异常；把带 `Icon(typ=BITMAP 168x168)` 的
-     抖音/多邻国通知清掉、只留 shell 通知时不再抛异常，但 `syncNotifications`
-     没有可推送条目（shell 通知不在 batch 里），因此也没有推送。也就是说
-     **该固件上只要 batch 里有真实应用通知，构建就大概率抛异常**，与 PC 侧无关。
-  3. PC 后续写入的 ICDF 帧（30 s 心跳）在手机侧仍会积压，直到 OAF 通道重建时才
-     被一次性投递（通道重开瞬间手机日志出现多条 `icdfNotifyAlive`）；这条与
-     batch 异常相互独立，仍需抓官方 Windows 客户端的实时通知对比帧形态。
-  4. **bind 路径本身是通的**：在通知面板打开时触发系统计时器，手机日志出现
-     `SynergyCallBackHelper$onViewBound$1.run(SynergyCallBackHelper.kt:163)` →
-     `IcdfNotificationHelper.onAddNotification(kt:70/83)`，紧接着就是同一个
-     `drawable2Bitmap` 异常。也就是说 PC 的订阅、手机的回调链都正常，
-     唯一失败点是 SystemUI 把通知图标画进软件 Bitmap 的这一句。
-  5. 因此当前真机链路是：**profile/会话/方法表/订阅/回调链全部成功，通知内容受
-     手机侧 `IcdfBuilder` 的硬件 Bitmap 缺陷阻塞**。要继续推进，需要（a）在
-     Windows 客户端上确认同一台手机是否也触发该异常，或（b）等 SystemUI 修复/换固件。
+     （软件 `Canvas` 画硬件 Bitmap 的 `BitmapDrawable`）。异常被逐条吞掉，循环继续，
+     因此一次 batch 里能看到 5 条同样的异常，而**没有任何一条构建成功**。
+  2. bind 路径同样成立：面板打开时触发系统计时器，日志出现
+     `SynergyCallBackHelper$onViewBound$1.run(kt:163)` →
+     `onAddNotification(kt:70/83)` → 同一个 `drawable2Bitmap` 异常。说明 PC 的订阅、
+     手机的 bind 回调链都是通的，失败点只在图标转字节这一句。
+  3. 不是缓存/时序问题：整机重启后（22:46，开机约 4 分钟、面板未打开）第一时间重连，
+     batch 仍逐条抛同样的异常，且**没有一条通知送出**（手机日志无
+     `send notification to PC`，PC 侧 0 条 Add/Delete）。
+  4. PC 后续写入的 ICDF 帧（30 s 心跳）在手机侧会积压到通道重建才投递，与 batch
+     异常是两条独立问题。
+  5. 结论：**profile/会话/方法表/订阅/回调链全部成功，通知内容被手机侧
+     `IcdfBuilder` 的硬件 Bitmap 缺陷阻塞**，PC 无法绕过（构建在手机侧、发生在
+     invoker 调用之前）。要继续推进，需要（a）用官方 Windows 客户端连同一台手机，
+     确认它是否也报同样的 `IcdfBuilder` 异常，或（b）等 SystemUI 修复/换固件。
 
 ---
 ### 9.2 文件
