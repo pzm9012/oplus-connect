@@ -1697,6 +1697,9 @@ GUI 仍以 60 ms 轮询跨回且 `/kms/status` 持续 connected，但共享期�
 
 ## 10. Windows harness
 
+在本机 Windows 上抓官方客户端的连接现场（进程/端口/抓包/日志）的方法，见
+[`windows-ai-capture-guide.md`](windows-ai-capture-guide.md)。
+
 当前入口：
 
 ```text
