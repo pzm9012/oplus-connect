@@ -40,6 +40,9 @@ use tracing::{debug, info, warn};
 use crate::clipboard::oaf::{
     DEFAULT_CHANNEL_CAPACITY, GrpcCommand, GrpcEvent, GrpcOutput, OafGrpcRoute,
 };
+use crate::notification::oaf::{
+    NOTIFICATION_SERVICE_PROFILE, NotificationCommand, NotificationEvent, NotificationRoute,
+};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -50,14 +53,18 @@ const PLATFORM_PC: u8 = 0x01;
 /// Profiles announced in the `0x0008` service list. The Windows sessions
 /// compared on Find X6 Pro advertised these four profiles; clipboard data in
 /// those sessions used the `Oplus_MacConnect` DataBus topic.
-pub const SERVICE_PROFILES: [&str; 5] = [
+pub const SERVICE_PROFILES: [&str; 6] = [
     "system:streamtransfer",
     "system:filetransfer",
     "app:unite.oplus.onet",
     "app:oshare.win.agent",
-    // ColorOS 15 discovers this only when it appears in the initial query.
-    // Peers without the profile simply omit it from their registration.
+    // ColorOS 15 discovers these only when they appear in the initial query.
+    // Peers without a profile simply omit it from their registration.
     "app:clipboardservice",
+    // SystemUI's ICDF notification manager. ColorOS 15 registers the provider
+    // only after the PC lists the profile, and never uses the ColorOS 16/17
+    // `Oplus_HeySynergy_…SyncNotification` DataBus topics.
+    "icdf.IcdfNotificationManager",
 ];
 
 /// The EPI TLV uses the historical value from the official client. It is not
@@ -2219,6 +2226,78 @@ fn clipboard_profile_binds() -> [Vec<u8>; 2] {
     ]
 }
 
+/// Local consumer agent handle for the ColorOS 15 notification profile. The
+/// phone's SystemUI provider is the acceptor; this handle is the initiator it
+/// answers on the created session.
+const LOCAL_NOTIFICATION_CONSUMER_AGENT: u16 = 0x1e9b;
+/// Capabilities reported for the notification consumer agent. The phone's
+/// provider advertises `01 00 04 00 0a`; a client uses the same shape.
+const NOTIFICATION_SERVICE_CAPABILITIES: [u8; 5] = [0x01, 0x00, 0x04, 0x00, 0x0a];
+/// Settle time before asking the phone for the notification service session.
+/// The provider builds its ICDF transport right after the create-service
+/// confirm, so the request is not sent in the same burst.
+const NOTIFICATION_SESSION_REQUEST_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `0x0008 sub=0x02` registration for the notification consumer role.
+fn notification_profile_registration() -> Vec<u8> {
+    let mut out = vec![0x00, 0x08, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+    push_registration_entry(
+        &mut out,
+        "NotificationConsumer;;",
+        LOCAL_NOTIFICATION_CONSUMER_AGENT,
+        NOTIFICATION_SERVICE_PROFILE,
+        NOTIFICATION_SERVICE_CAPABILITIES,
+    );
+    out
+}
+
+/// `0x0008 sub=0x01` profile selection sent after the phone advertises the
+/// notification manager.
+fn notification_service_selection() -> Vec<u8> {
+    let mut out = vec![0x00, 0x08, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+    out.extend_from_slice(NOTIFICATION_SERVICE_PROFILE.as_bytes());
+    out.push(b';');
+    out
+}
+
+/// Asks the phone to open a notification service session and opens the OAF
+/// stream for it. Both frames are required: the provider's generic channel
+/// server only builds the ICDF transport after the stream-open control frame.
+async fn request_notification_session(
+    sock: &mut TcpStream,
+    peer_agent: u16,
+    session: u16,
+) -> std::io::Result<()> {
+    write_frame(sock, &notification_service_request(peer_agent, session)).await?;
+    let mut frame = encode_transport_header(session, 1).to_vec();
+    frame.extend_from_slice(&[0x01, 0x00, 0x00]);
+    write_frame(sock, &frame).await
+}
+
+/// `0x0008 sub=0x03` bind for the local notification consumer agent.
+fn notification_profile_bind() -> Vec<u8> {
+    let mut out = vec![
+        0x00, 0x08, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+    ];
+    out.extend_from_slice(b"NotificationConsumer;;");
+    out.push(0);
+    out.extend_from_slice(&LOCAL_NOTIFICATION_CONSUMER_AGENT.to_be_bytes());
+    out.extend_from_slice(NOTIFICATION_SERVICE_PROFILE.as_bytes());
+    out.push(b';');
+    out.extend_from_slice(&NOTIFICATION_SERVICE_CAPABILITIES);
+    out
+}
+
+fn notification_service_request(peer_provider_agent: u16, session_id: u16) -> Vec<u8> {
+    create_service_request(
+        peer_provider_agent,
+        LOCAL_NOTIFICATION_CONSUMER_AGENT,
+        NOTIFICATION_SERVICE_PROFILE,
+        session_id,
+        104,
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RegisteredService {
     service_name: String,
@@ -2502,6 +2581,37 @@ impl GrpcRouteHandle {
     }
 }
 
+/// Handle to one running ColorOS 15 notification route.
+struct NotificationRouteHandle {
+    inbound: mpsc::Sender<Vec<u8>>,
+    /// Click/reply commands for the mounted notification; the GUI action
+    /// handlers use it once they are wired to the desktop toast callbacks.
+    #[allow(dead_code)]
+    commands: mpsc::Sender<NotificationCommand>,
+}
+
+impl NotificationRouteHandle {
+    fn client(
+        session_id: u16,
+        outbound: mpsc::Sender<GrpcOutput>,
+        events: mpsc::Sender<NotificationEvent>,
+    ) -> Self {
+        let (inbound_tx, inbound_rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
+        let (commands_tx, commands_rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
+        tokio::spawn(NotificationRoute::start_client(
+            inbound_rx,
+            outbound,
+            commands_rx,
+            events,
+            session_id,
+        ));
+        Self {
+            inbound: inbound_tx,
+            commands: commands_tx,
+        }
+    }
+}
+
 pub async fn serve_with_events<F, Fut>(
     sock: TcpStream,
     peer: std::net::SocketAddr,
@@ -2600,6 +2710,21 @@ async fn run_session<F, Fut>(
                 }
             }
         });
+    // ColorOS 15 SystemUI exposes notifications on its own OAF session. It is
+    // allocated separately from the clipboard channel so either service can be
+    // missing without disturbing the other.
+    let notification_session =
+        configured_session("OPLUS_NOTIFICATION_SESSION").unwrap_or_else(|| {
+            loop {
+                let candidate = allocate_session_id();
+                if candidate != local_session
+                    && candidate != oshare_session
+                    && candidate != clipboard_session
+                {
+                    break candidate;
+                }
+            }
+        });
     let mut peer_sessions: Vec<u16> = Vec::new();
     let mut peer_clipboard_provider_agent: Option<u16> = None;
     let mut peer_service_agent = PEER_SERVICE_AGENT;
@@ -2642,6 +2767,18 @@ async fn run_session<F, Fut>(
     let mut next_clipboard_icdf_init = std::time::Instant::now() + CLIPBOARD_ICDF_INIT_DELAY;
     let mut clipboard_icdf_slow_poll = false;
     let clipboard_request_at = std::time::Instant::now() + CLIPBOARD_SESSION_REQUEST_DELAY;
+    // ColorOS 15 notification channel. `OPLUS_NOTIFICATION_GRPC=0` keeps it off
+    // for phones that already deliver notifications over the DBS topics.
+    let notification_grpc_enabled = std::env::var("OPLUS_NOTIFICATION_GRPC").as_deref() != Ok("0");
+    let mut peer_notification_agent: Option<u16> = None;
+    let mut notification_selection_sent = false;
+    let mut notification_session_confirmed = false;
+    let mut notification_client_bound = false;
+    let mut notification_stream_opened = false;
+    let mut notification_request_at: Option<std::time::Instant> = None;
+    let mut notification_route: Option<NotificationRouteHandle> = None;
+    let (notification_events_tx, mut notification_events_rx) =
+        mpsc::channel::<NotificationEvent>(DEFAULT_CHANNEL_CAPACITY);
     // The phone only pushes its clipboard after `IcdfStatus=Ready` arrives while
     // the gRPC channel is up (`FileShareEngineService` dispatches scene 30 →
     // `ClipBoardDataBusScene.sendClipToRemote`), and it never pushes on its own
@@ -3217,6 +3354,49 @@ async fn run_session<F, Fut>(
                 }
             }, if local_session_confirmed && link_info_sent => continue,
             Some(output) = grpc_outbound_rx.recv() => {
+                // The notification channel is a client-only ICDF route and is
+                // not in `grpc_routes`, but it is framed exactly like the
+                // clipboard client channel: plaintext `[transport][0x00][ICDF…]`.
+                if output.session_id == notification_session && notification_route.is_some() {
+                    tracing::debug!(
+                        "panta[{}]: notification ICDF tx {}B on session={}",
+                        peer,
+                        output.bytes.len(),
+                        output.session_id
+                    );
+                    let sealed = std::env::var("OPLUS_NOTIFICATION_SEALED").as_deref() == Ok("1");
+                    let built = if sealed {
+                        seal_grpc_oaf_frame(
+                            output.session_id,
+                            &output.bytes,
+                            ksc.as_deref(),
+                            &client_rc2,
+                            &server_rc2,
+                            &mut delivery_sequences,
+                        )
+                    } else {
+                        build_grpc_oaf_frame(output.session_id, &output.bytes)
+                    };
+                    match built {
+                        Ok(frame) => {
+                            if let Err(error) = write_frame(&mut sock, &frame).await {
+                                warn!(
+                                    "panta[{}]: cannot write notification gRPC session={}: {}",
+                                    peer, output.session_id, error
+                                );
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            warn!(
+                                "panta[{}]: cannot frame notification gRPC session={}: {}",
+                                peer, output.session_id, error
+                            );
+                            notification_route = None;
+                        }
+                    }
+                    continue;
+                }
                 if grpc_routes.contains_key(&output.session_id) {
                     // The phone parses this channel's OAF payload as a plain
                     // `ICDF` byte string after one type byte: the official
@@ -3335,6 +3515,63 @@ async fn run_session<F, Fut>(
                 }
                 continue;
             }
+            Some(event) = notification_events_rx.recv() => {
+                match event {
+                    NotificationEvent::Ready { session_id } => {
+                        info!(
+                            "panta[{}]: notification subscriptions ready on session={}",
+                            peer, session_id
+                        );
+                    }
+                    NotificationEvent::Add { session_id, notification } => {
+                        if notification_route.is_some() {
+                            let icon = notification.icon.as_deref().map(|icon| {
+                                use base64::Engine as _;
+                                base64::engine::general_purpose::STANDARD.encode(icon)
+                            });
+                            show_desktop_notification(
+                                &notification.key,
+                                notification.display_label(),
+                                &notification.title,
+                                &notification.content,
+                                icon.as_deref(),
+                            );
+                            if let Some(broadcaster) = params.event_broadcaster.as_ref() {
+                                let event = serde_json::json!({
+                                    "event": "notification_callback",
+                                    "key": notification.key,
+                                    "app": notification.display_label(),
+                                    "title": notification.title,
+                                    "content": notification.content,
+                                    "pkg": notification.package,
+                                    "when": notification.when_ms,
+                                    "session": session_id,
+                                });
+                                broadcaster(&event.to_string());
+                            }
+                        }
+                    }
+                    NotificationEvent::Delete { key, .. } => {
+                        close_desktop_notification(&key);
+                    }
+                    NotificationEvent::Closed { session_id } => {
+                        if notification_route
+                            .as_ref()
+                            .is_some_and(|_| session_id == notification_session)
+                        {
+                            notification_route = None;
+                        }
+                        notification_session_confirmed = false;
+                        notification_client_bound = false;
+                        notification_stream_opened = false;
+                        info!(
+                            "panta[{}]: notification gRPC route session={} closed",
+                            peer, session_id
+                        );
+                    }
+                }
+                continue;
+            }
             result = read_or_clipboard_tick(&mut sock, &mut clipboard_tick, &mut pending_clipboard, &mut chunk) => result,
         } {
             ClipboardPollResult::Tick => {
@@ -3429,6 +3666,36 @@ async fn run_session<F, Fut>(
                         info!(
                             "panta[{}]: requested clipboard gRPC session={} agent={:#06x}->{:#06x} after DBS settle",
                             peer, clipboard_session, LOCAL_CLIPBOARD_CONSUMER_AGENT, peer_agent
+                        );
+                    }
+                    if !notification_session_confirmed
+                        && !notification_stream_opened
+                        && notification_selection_sent
+                        && notification_request_at.is_some_and(|at| now >= at)
+                        && let Some(peer_agent) = peer_notification_agent
+                    {
+                        notification_request_at = None;
+                        if let Err(error) = request_notification_session(
+                            &mut sock,
+                            peer_agent,
+                            notification_session,
+                        )
+                        .await
+                        {
+                            warn!(
+                                "panta[{}]: cannot create notification session: {}",
+                                peer, error
+                            );
+                            return;
+                        }
+                        notification_stream_opened = true;
+                        info!(
+                            "panta[{}]: requested notification gRPC session={} \
+                             agent={:#06x}->{:#06x}",
+                            peer,
+                            notification_session,
+                            LOCAL_NOTIFICATION_CONSUMER_AGENT,
+                            peer_agent
                         );
                     }
                     if !injected
@@ -3797,6 +4064,42 @@ async fn run_session<F, Fut>(
                                 peer, peer_clipboard_agents
                             );
                         }
+                        // ColorOS 15 SystemUI registers `icdf.IcdfNotificationManager`
+                        // only once the PC lists the profile. The provider is the
+                        // acceptor; the PC subscribes from a consumer agent.
+                        if notification_grpc_enabled
+                            && let Some(provider) = services
+                                .iter()
+                                .find(|service| service.profile == NOTIFICATION_SERVICE_PROFILE)
+                                .map(|service| service.agent)
+                        {
+                            peer_notification_agent = Some(provider);
+                            if !notification_selection_sent {
+                                let frames = [
+                                    notification_service_selection(),
+                                    notification_profile_registration(),
+                                    notification_profile_bind(),
+                                ];
+                                for frame in frames {
+                                    if let Err(error) = write_frame(&mut sock, &frame).await {
+                                        warn!(
+                                            "panta[{}]: cannot advertise notification profile: {}",
+                                            peer, error
+                                        );
+                                        return;
+                                    }
+                                }
+                                notification_selection_sent = true;
+                                notification_request_at = Some(
+                                    std::time::Instant::now() + NOTIFICATION_SESSION_REQUEST_DELAY,
+                                );
+                                info!(
+                                    "panta[{}]: advertised {NOTIFICATION_SERVICE_PROFILE} \
+                                     (phone agent={provider:#06x})",
+                                    peer
+                                );
+                            }
+                        }
                     }
                 }
                 Some(0x00) if body.get(1) == Some(&0x08) && body.get(2) == Some(&0x01) => {
@@ -3962,6 +4265,29 @@ async fn run_session<F, Fut>(
                                         }
                                     }
                                     if duplicate {
+                                        continue;
+                                    }
+                                    if session_id == notification_session {
+                                        if let Some(route) = notification_route.as_ref() {
+                                            append_protocol_log(
+                                                "oppo-grpc-rx.log",
+                                                &format!(
+                                                    "[{}] session={} {}",
+                                                    peer,
+                                                    session_id,
+                                                    hex(&plain)
+                                                ),
+                                            );
+                                            let rejected = route.inbound.try_send(plain).is_err();
+                                            if rejected {
+                                                notification_route = None;
+                                                warn!(
+                                                    "panta[{}]: notification gRPC route \
+                                                     session={} backpressure",
+                                                    peer, session_id
+                                                );
+                                            }
+                                        }
                                         continue;
                                     }
                                     if grpc_routes.contains_key(&session_id) {
@@ -4604,6 +4930,37 @@ async fn run_session<F, Fut>(
                                 ));
                             }
                         }
+                        // SystemUI's provider answers `true`, which the OAF
+                        // control layer reports as status 1; both 0 and 1 allow
+                        // the session.
+                        if matches!(confirm.status, 0 | 1)
+                            && confirm.profile == NOTIFICATION_SERVICE_PROFILE
+                            && confirm.sessions.contains(&notification_session)
+                        {
+                            notification_session_confirmed = true;
+                            info!(
+                                "panta[{}]: notification gRPC session={} confirmed",
+                                peer, notification_session
+                            );
+                            if !notification_client_bound
+                                && let Some(provider_agent) = peer_notification_agent
+                            {
+                                notification_client_bound = true;
+                                info!(
+                                    "panta[{}]: bound notification consumer agent on \
+                                     session={} (agent={:#06x}->{:#06x})",
+                                    peer,
+                                    notification_session,
+                                    LOCAL_NOTIFICATION_CONSUMER_AGENT,
+                                    provider_agent
+                                );
+                                replies.push(create_service_bind(
+                                    provider_agent,
+                                    LOCAL_NOTIFICATION_CONSUMER_AGENT,
+                                    NOTIFICATION_SERVICE_PROFILE,
+                                ));
+                            }
+                        }
                         if confirm.status == 0
                             && confirm.profile == "app:unite.oplus.onet"
                             && confirm.sessions.contains(&local_session)
@@ -4674,6 +5031,17 @@ async fn run_session<F, Fut>(
                         info!(
                             "panta[{}]: started clipboard gRPC consumer on session={}",
                             peer, clipboard_session
+                        );
+                    }
+                    if notification_session_confirmed && notification_route.is_none() {
+                        notification_route = Some(NotificationRouteHandle::client(
+                            notification_session,
+                            grpc_outbound_tx.clone(),
+                            notification_events_tx.clone(),
+                        ));
+                        info!(
+                            "panta[{}]: started notification gRPC consumer on session={}",
+                            peer, notification_session
                         );
                     }
                     // The official client opens a dedicated session for the sharing agent.
@@ -5096,17 +5464,18 @@ mod tests {
     }
 
     #[test]
-    fn service_list_matches_the_official_capture_and_adds_coloros15_clipboard() {
+    fn service_list_matches_the_official_capture_and_adds_coloros15_profiles() {
         // The first four entries are the official ColorOS 16/17 capture. The
-        // fifth is required for ColorOS 15 capability discovery; unsupported
-        // peers simply omit it from their registration.
+        // last two are required for ColorOS 15 capability discovery; unsupported
+        // peers simply omit them from their registration.
         let official = hex_to_vec(
             "00080102000000000473797374656d3a73747265616d7472616e736665723b73797374656d3a66696c657472616e736665723b6170703a756e6974652e6f706c75732e6f6e65743b6170703a6f73686172652e77696e2e6167656e743b",
         );
         assert_eq!(build_service_list(&SERVICE_PROFILES[..4]), official);
         assert_eq!(official.len(), 93);
-        assert_eq!(SERVICE_PROFILES.len(), 5);
+        assert_eq!(SERVICE_PROFILES.len(), 6);
         assert_eq!(SERVICE_PROFILES[4], CLIPBOARD_SERVICE_PROFILE);
+        assert_eq!(SERVICE_PROFILES[5], NOTIFICATION_SERVICE_PROFILE);
         assert_ne!(build_service_list(&SERVICE_PROFILES), official);
     }
 

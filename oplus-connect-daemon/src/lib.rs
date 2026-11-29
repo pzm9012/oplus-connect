@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod expand_cast;
 pub mod kms;
 pub mod net_utils;
+pub mod notification;
 pub mod panta;
 pub mod platform;
 pub mod probe;
@@ -13,6 +14,7 @@ pub mod state;
 
 #[cfg(unix)]
 pub mod file_share;
+pub mod icdf;
 #[cfg(unix)]
 pub mod ipc;
 

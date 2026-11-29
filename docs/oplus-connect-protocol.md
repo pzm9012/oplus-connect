@@ -1244,6 +1244,106 @@ Windows 后端使用 `winrt-toast-reborn`（稳定 tag/group 更新、toast hist
 
 官方 Windows 抓包、会话编号和 toast 现场记录只作为协议依据，保存在
 `windows-protocol-evidence/` 与 `analysis/windows-notification-activation-20261101-013518/`。
+
+#### ColorOS 15：`icdf.IcdfNotificationManager`（ICDF over OAF）
+
+ColorOS 15（Reno10 Pro / PHV110 / `15.0.0.1351`）**不使用**上文的 DBS topic
+通知通道：手机发出的 topic sync 只有 `CSDP`、`MaterialFlowTopic`、
+`Oplus_HeySynergy_ApplicationRelay_00`，没有 `…SyncNotification_Publisher` /
+`_Subscriber`。这一代把通知做成 SystemUI 里的 ICDF gRPC 服务：
+
+```text
+OAF service profile   icdf.IcdfNotificationManager
+provider              com.android.systemui / com.oplus.systemui.statusbar.notification.icdf.IcdfNotificationManagerProvider
+channel               104
+```
+
+**profile 通告**：手机只有在 PC 的 `0x0008 sub=0x01` 服务列表里看到
+`icdf.IcdfNotificationManager` 之后，才会在 `0x0008 sub=0x02` 注册里发布
+SystemUI 的 agent（实测 `<包名>;D6A6…;` + agent `0xa9a9` +
+profile `icdf.IcdfNotificationManager` + capabilities `01 00 04 00 0a`）。
+`SERVICE_PROFILES` 因此增加该 profile；对不支持的机型只是多一个无人认领的名字。
+
+**建会话**（与剪贴板同形，`panta` 内实现）：
+`0x0008 sub=0x01` selection → `sub=0x02` 注册 `NotificationConsumer;;`
+（agent 0x1e9b）→ `sub=0x03` bind → `create_service_request(peer=0xa9a9,
+initiator=0x1e9b, profile, session, channel=104)`，随后在同一 session 上发
+`[transport][01 00 00]` 打开 OAF stream。手机回 `create_service_confirm
+status=0 sessions=[…]`。
+
+**gRPC 方法表**（`icdf_notification_manager.proto`，从 SystemUI 的
+protobuf-lite `RawMessageInfo` 还原）：
+
+| 方法 | 类型 | 请求 | 响应 |
+|---|---|---|---|
+| `icdfAddNotification` | server streaming | `Empty` | `IcdfNotification` |
+| `icdfDeleteNotification` | server streaming | `Empty` | `StringValue`（key） |
+| `icdfError` | server streaming | `Empty` | `Int32Value` |
+| `icdfUpdateRankingMap` | server streaming | `Empty` | `IcdfRankingMap` |
+| `icdfNotifyAlive` | unary | `Empty` | `Int32Value` |
+| `icdfNotificationClicked` | unary | `StringValue` | `Empty` |
+| `icdfReplyMessage` | unary | `ReplyMsg` | `Empty` |
+| `icdfActionClicked` | unary | `IcdfAction` | `Empty` |
+| `icdfConsumerDelete` | unary | `StringValue` | `Empty` |
+| `icdfConsumerDeleteAll` | unary | `Empty` | `Empty` |
+| `icdfHeadsUpUnpinned` | unary | `StringValue` | `Empty` |
+
+ICDF `0x0f` 方法表里 `rpcType` 用 gRPC `MethodType` 序号（`0`=unary、
+`2`=server streaming），`channel=104`，`flags=2`（encrypt）。手机回日志
+`ICDF.TransportAdapter: cfg rpc method … type 2, channelId 104, encrypt true`
+即表示接受该表。
+
+**消息结构**（字段号已确认）：
+
+```protobuf
+message IcdfNotification {
+  StringValue pkgName = 1;  BoolValue pinned = 2;  BoolValue onGoing = 3;
+  StringValue key = 4;      HeaderView headerView = 5;
+  ContractedChild contractedChild = 6; ExpandedChild expandedChild = 7;
+  GroupState groupState = 8; BoolValue isCustomContent = 9; BoolValue isVerification = 10;
+}
+message HeaderView {
+  StringValue label = 1; BoolValue showWhen = 2; Int64Value when = 3;
+  BytesValue smallIcon = 4; StringValue headerTextSecondary = 5; StringValue headerText = 6;
+}
+message ContractedChild {
+  StringValue contractedTitle = 1; StringValue contractedContent = 2;
+  BytesValue largeIcon = 3; ProgressState progress = 4;
+}
+message ReplyMsg {
+  StringValue notificationKey = 1; StringValue replyText = 2; Int32Value actionId = 3;
+}
+message IcdfAction {
+  StringValue notificationKey = 1; Int32Value actionId = 2; StringValue label = 3;
+  BytesValue icon = 4; BoolValue smartReply = 5;
+}
+```
+
+Rust 侧：`daemon/src/icdf/`（ICDF 帧与 gRPC 消息编解码，剪贴板与通知共用）、
+`daemon/src/notification/proto.rs`（上述消息）、`daemon/src/notification/oaf.rs`
+（订阅 `icdfAddNotification`/`icdfDeleteNotification`/`icdfError`、每 30 s 的
+`icdfNotifyAlive`、通知映射到 `show_desktop_notification`）。`OPLUS_NOTIFICATION_GRPC=0`
+可关闭该通道（例如手机同时走 DBS）。
+
+**真机状态（2026-11-29，Reno10 Pro）**：
+
+- 已验证：profile 通告 → 会话确认 → 订阅方法表被接受 →
+  SystemUI 日志出现 `recv cmd_server_recv_head … icdfAddNotification`、
+  `ServerStream create, streamId 1/3/5`、`writeHeaders`；订阅取消时手机回
+  `PC_Synergy-->onConnectCanceled`。
+- 未打通：**通知内容尚未到达 PC**。观察到两个手机侧行为：
+  1. 收到订阅后 SystemUI 会跑一次全量 `syncNotifications`；本轮在
+     `IcdfBuilder.drawable2Bitmap` 抛
+     `IllegalArgumentException: Software rendering doesn't support hardware bitmaps`
+     （通知图标是硬件 Bitmap），异常穿出 `syncNotifications$1.run`，
+     该批推送整体中断；同一通话里后续通知也不再触发（HandlerThread 疑似已结束）。
+     这是手机侧实现问题，PC 无法规避，需要先清掉图标异常的常驻通知或等固件修复。
+  2. 除订阅那一批之外，PC 后续写入的 ICDF 帧（如 30 s 心跳）在手机侧会积压，
+     直到 OAF 通道重建时才被一次性投递（手机日志在通道重开瞬间才出现多条
+     `icdfNotifyAlive`）。因此实时推送依赖手机侧 transport 何时读帧，
+     仍需抓一次官方 Windows 客户端的实时通知来对比帧形态。
+
+---
 ### 9.2 文件
 
 `system:filetransfer` 和多通道协商已识别；文件数据面仍未完成，GUI 暂不提供文件互传或扫码入口。项目约束禁止用 ADB push/pull 代替协议实现。

@@ -10,12 +10,19 @@
 //! carry the panta `session_id` supplied by the caller.
 
 use std::collections::HashMap;
-use std::error::Error as StdError;
-use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, trace, warn};
+
+pub use crate::icdf::{GrpcMessageDecoder, GrpcOutput, IcdfFrame};
+use crate::icdf::{
+    ICDF_CMD_CANCEL, ICDF_CMD_DATA, ICDF_CMD_HALF_CLOSE, ICDF_CMD_HEAD, ICDF_CMD_PEER_CLOSE,
+    ICDF_CMD_PEER_DATA, ICDF_CMD_PEER_HEAD, ICDF_CMD_PEER_TRAILER, ICDF_RPC_METHOD_CONFIG,
+    IcdfDecoder, MAX_GRPC_MESSAGE_SIZE, MAX_ICDF_MESSAGE_SIZE, OafError, encode_icdf_payload,
+    encode_varint, icdf_data_body, icdf_data_payload, icdf_head_body, icdf_head_method,
+    icdf_head_pairs, read_varint, skip_protobuf_field, split_response_messages,
+};
 
 /// OAF service profile advertised by ColorOS 15.
 pub const CLIPBOARD_SERVICE_PROFILE: &str = "app:clipboardservice";
@@ -23,28 +30,9 @@ pub const CLIPBOARD_SERVICE_PROFILE: &str = "app:clipboardservice";
 pub const COPY_TO_CLIP_PATH: &str = "/ClipBoardService/copyToClip";
 /// Server-streaming RPC used to read the peer clipboard.
 pub const GET_CLIP_DATA_PATH: &str = "/ClipBoardService/getClipData";
-/// Maximum size of one protobuf/gRPC message (1 MiB).
-pub const MAX_GRPC_MESSAGE_SIZE: usize = 1024 * 1024;
-/// Largest protobuf message that still fits one OAF frame.
-///
-/// Panta prefixes every OAF frame with a `u16` length, so the frame is
-/// `2` (transport header) + `1` (type byte) + `11` (ICDF header) + `8` (ICDF
-/// data body) + payload bytes. Anything larger cannot be framed and would be
-/// dropped by the writer, so it has to be refused here without disturbing the
-/// route or the RPC that is waiting for its reply.
-pub const MAX_ICDF_MESSAGE_SIZE: usize = u16::MAX as usize - (2 + 1 + 11 + 8);
 /// Suggested capacity for the bounded panta route channels.
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 64;
 
-const ICDF_MAGIC: &[u8; 4] = b"ICDF";
-/// `grpcchannel/inner/a.d(..., 15, body, false)` publishes the RPC method table
-/// (method name, rpc type, channel id, compress/encrypt flags) before the first
-/// request, on stream 0.
-const ICDF_RPC_METHOD_CONFIG: u8 = 0x0f;
-const ICDF_HEADER_SIZE: usize = 11;
-/// Largest ICDF body accepted from the peer (one gRPC message plus framing).
-const MAX_ICDF_BODY_SIZE: usize = 4 * 1024 * 1024;
-const GRPC_PREFIX_SIZE: usize = 5;
 const MAX_RPC_MESSAGES: usize = 256;
 /// Concurrent request streams accepted from the phone per route.
 const MAX_INBOUND_STREAMS: usize = 16;
@@ -68,15 +56,6 @@ const GRPC_UNIMPLEMENTED: u32 = 12;
 /// `AppState::broadcast_event`. It is a callback rather than an `AppState` value
 /// so one route can be owned by an individual authenticated session.
 pub type EventBroadcaster = Arc<dyn Fn(&str) + Send + Sync>;
-
-/// An encoded ICDF byte string destined for one panta session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrpcOutput {
-    /// Panta session selected by the service registration.
-    pub session_id: u16,
-    /// Complete `ICDF` frames, without the outer OAF transport/GCM header.
-    pub bytes: Vec<u8>,
-}
 
 /// Events emitted by a clipboard route to the panta owner.
 #[derive(Debug, Clone)]
@@ -169,159 +148,6 @@ impl OafGrpcRoute {
     }
 }
 
-/// Errors produced by the ICDF, protobuf, and gRPC codecs.
-#[derive(Debug)]
-pub enum OafError {
-    /// An ICDF frame did not begin with `ICDF`.
-    InvalidMagic,
-    /// An ICDF size field was too small or too large.
-    InvalidLength(&'static str),
-    /// ClipData was not valid UTF-8 text.
-    InvalidUtf8,
-    /// ClipData was not a valid protobuf byte field.
-    InvalidProtobuf(&'static str),
-    /// A gRPC message prefix was malformed or compressed.
-    InvalidGrpcPrefix(&'static str),
-    /// A gRPC message exceeded [`MAX_GRPC_MESSAGE_SIZE`].
-    MessageTooLarge(usize),
-    /// One RPC exceeded the message-count limit.
-    TooManyMessages(usize),
-    /// A channel closed or a gRPC message ended midway through a frame.
-    Truncated,
-    /// A route channel closed.
-    ChannelClosed,
-}
-
-impl fmt::Display for OafError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidMagic => formatter.write_str("invalid ICDF magic"),
-            Self::InvalidLength(reason) => write!(formatter, "invalid ICDF length: {reason}"),
-            Self::InvalidUtf8 => formatter.write_str("ClipData is not UTF-8"),
-            Self::InvalidProtobuf(reason) => {
-                write!(formatter, "invalid ClipData protobuf: {reason}")
-            }
-            Self::InvalidGrpcPrefix(reason) => write!(formatter, "invalid gRPC prefix: {reason}"),
-            Self::MessageTooLarge(size) => {
-                write!(formatter, "gRPC message is too large ({size} bytes)")
-            }
-            Self::TooManyMessages(count) => {
-                write!(formatter, "RPC has too many messages ({count})")
-            }
-            Self::Truncated => formatter.write_str("truncated framed message"),
-            Self::ChannelClosed => formatter.write_str("route channel closed"),
-        }
-    }
-}
-
-impl StdError for OafError {}
-
-/// One complete ICDF frame: `ICDF`, size, stream id, command, body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IcdfFrame {
-    /// Stream id copied from the 16-bit ICDF metadata.
-    pub stream_id: u16,
-    /// ICDF command (`0x0f` method config, `0x07` head, `0x08` data, …).
-    pub frame_type: u8,
-    /// Command body, whose layout depends on [`Self::frame_type`].
-    pub body: Vec<u8>,
-}
-
-/// Incrementally decodes a byte stream containing zero or more ICDF frames.
-///
-/// The pending buffer is capped at one maximum-sized ICDF frame. A malformed
-/// frame poisons the decoder so later chunks cannot be misinterpreted.
-#[derive(Debug, Default)]
-pub struct IcdfDecoder {
-    pending: Vec<u8>,
-    failed: bool,
-}
-
-impl IcdfDecoder {
-    /// Creates an empty decoder.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Consumes a transport chunk and returns every completed ICDF frame.
-    pub fn push(&mut self, mut chunk: &[u8]) -> Result<Vec<IcdfFrame>, OafError> {
-        if self.failed {
-            return Err(OafError::InvalidMagic);
-        }
-
-        let mut frames = Vec::new();
-        loop {
-            while self.pending.len() < ICDF_HEADER_SIZE && !chunk.is_empty() {
-                let count = (ICDF_HEADER_SIZE - self.pending.len()).min(chunk.len());
-                self.pending.extend_from_slice(&chunk[..count]);
-                chunk = &chunk[count..];
-            }
-            if self.pending.len() < ICDF_HEADER_SIZE {
-                break;
-            }
-
-            if &self.pending[..4] != ICDF_MAGIC {
-                return Err(self.fail(OafError::InvalidMagic));
-            }
-            let size = u32::from_be_bytes(self.pending[4..8].try_into().unwrap()) as usize;
-            if size < 3 {
-                return Err(self.fail(OafError::InvalidLength("size is smaller than 3")));
-            }
-            let payload_size = size - 3;
-            if payload_size > MAX_ICDF_BODY_SIZE {
-                return Err(self.fail(OafError::InvalidLength("body exceeds ICDF limit")));
-            }
-            let total_size = ICDF_HEADER_SIZE + payload_size;
-            while self.pending.len() < total_size && !chunk.is_empty() {
-                let count = (total_size - self.pending.len()).min(chunk.len());
-                self.pending.extend_from_slice(&chunk[..count]);
-                chunk = &chunk[count..];
-            }
-            if self.pending.len() < total_size {
-                break;
-            }
-
-            let encoded: Vec<u8> = self.pending.drain(..total_size).collect();
-            frames.push(IcdfFrame {
-                stream_id: u16::from_be_bytes(encoded[8..10].try_into().unwrap()),
-                frame_type: encoded[10],
-                body: encoded[11..].to_vec(),
-            });
-        }
-        Ok(frames)
-    }
-
-    /// Verifies that no partial ICDF frame remains.
-    pub fn finish(&mut self) -> Result<(), OafError> {
-        if self.failed {
-            return Err(OafError::InvalidMagic);
-        }
-        if self.pending.is_empty() {
-            Ok(())
-        } else {
-            Err(OafError::Truncated)
-        }
-    }
-
-    fn fail(&mut self, error: OafError) -> OafError {
-        self.failed = true;
-        self.pending.clear();
-        error
-    }
-}
-
-/// Encodes one ICDF frame: magic, size, stream id, command, body.
-fn encode_icdf_payload(stream_id: u16, frame_type: u8, payload: &[u8]) -> Vec<u8> {
-    let size = u32::try_from(payload.len() + 3).expect("ICDF payload limit fits in u32");
-    let mut encoded = Vec::with_capacity(ICDF_HEADER_SIZE + payload.len());
-    encoded.extend_from_slice(ICDF_MAGIC);
-    encoded.extend_from_slice(&size.to_be_bytes());
-    encoded.extend_from_slice(&stream_id.to_be_bytes());
-    encoded.push(frame_type);
-    encoded.extend_from_slice(payload);
-    encoded
-}
-
 /// Body of the `ICDF` type-0x0f "RPC method configuration" message:
 /// `count u32`, then per method `len u32`, method, `rpcType u16`, `channel u16`,
 /// `flags u32` (1 = compress, 2 = encrypt) and a reserved `u32`.
@@ -407,141 +233,6 @@ impl ClipData {
     }
 }
 
-fn read_varint(input: &[u8]) -> Result<(u64, &[u8]), OafError> {
-    let mut value = 0u64;
-    for (index, byte) in input.iter().copied().take(10).enumerate() {
-        value |= u64::from(byte & 0x7f) << (index * 7);
-        if byte & 0x80 == 0 {
-            if index == 9 && byte > 1 {
-                return Err(OafError::InvalidProtobuf("varint overflow"));
-            }
-            return Ok((value, &input[index + 1..]));
-        }
-    }
-    Err(OafError::InvalidProtobuf("invalid varint"))
-}
-
-fn encode_varint(mut value: u64, output: &mut Vec<u8>) {
-    while value >= 0x80 {
-        output.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    output.push(value as u8);
-}
-
-fn skip_protobuf_field(input: &[u8], wire_type: u8) -> Result<&[u8], OafError> {
-    match wire_type {
-        0 => {
-            let (_, remaining) = read_varint(input)?;
-            Ok(remaining)
-        }
-        1 => {
-            if input.len() < 8 {
-                Err(OafError::InvalidProtobuf("truncated fixed64"))
-            } else {
-                Ok(&input[8..])
-            }
-        }
-        2 => {
-            let (length, remaining) = read_varint(input)?;
-            let length = usize::try_from(length)
-                .map_err(|_| OafError::InvalidProtobuf("field length overflow"))?;
-            if length > remaining.len() {
-                Err(OafError::InvalidProtobuf(
-                    "truncated length-delimited field",
-                ))
-            } else {
-                Ok(&remaining[length..])
-            }
-        }
-        5 => {
-            if input.len() < 4 {
-                Err(OafError::InvalidProtobuf("truncated fixed32"))
-            } else {
-                Ok(&input[4..])
-            }
-        }
-        _ => Err(OafError::InvalidProtobuf("unsupported wire type")),
-    }
-}
-
-/// Incrementally decodes uncompressed gRPC messages from DATA command bodies.
-#[derive(Debug, Default)]
-pub struct GrpcMessageDecoder {
-    pending: Vec<u8>,
-    failed: bool,
-}
-
-impl GrpcMessageDecoder {
-    /// Creates an empty gRPC message decoder.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Consumes a DATA chunk and returns all complete message payloads.
-    pub fn push(&mut self, mut chunk: &[u8]) -> Result<Vec<Vec<u8>>, OafError> {
-        if self.failed {
-            return Err(OafError::InvalidGrpcPrefix("decoder is poisoned"));
-        }
-
-        let mut messages = Vec::new();
-        loop {
-            while self.pending.len() < GRPC_PREFIX_SIZE && !chunk.is_empty() {
-                let count = (GRPC_PREFIX_SIZE - self.pending.len()).min(chunk.len());
-                self.pending.extend_from_slice(&chunk[..count]);
-                chunk = &chunk[count..];
-            }
-            if self.pending.len() < GRPC_PREFIX_SIZE {
-                break;
-            }
-            if self.pending[0] != 0 {
-                return Err(self.fail(OafError::InvalidGrpcPrefix(
-                    "compressed messages are unsupported",
-                )));
-            }
-            let size = u32::from_be_bytes(self.pending[1..5].try_into().unwrap()) as usize;
-            if size > MAX_GRPC_MESSAGE_SIZE {
-                return Err(self.fail(OafError::MessageTooLarge(size)));
-            }
-            let total_size = GRPC_PREFIX_SIZE + size;
-            while self.pending.len() < total_size && !chunk.is_empty() {
-                let count = (total_size - self.pending.len()).min(chunk.len());
-                self.pending.extend_from_slice(&chunk[..count]);
-                chunk = &chunk[count..];
-            }
-            if self.pending.len() < total_size {
-                break;
-            }
-            messages.push(
-                self.pending
-                    .drain(..total_size)
-                    .skip(GRPC_PREFIX_SIZE)
-                    .collect(),
-            );
-        }
-        Ok(messages)
-    }
-
-    /// Verifies that no partial gRPC message remains.
-    pub fn finish(&mut self) -> Result<Vec<Vec<u8>>, OafError> {
-        if self.failed {
-            return Err(OafError::InvalidGrpcPrefix("decoder is poisoned"));
-        }
-        if self.pending.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(OafError::Truncated)
-        }
-    }
-
-    fn fail(&mut self, error: OafError) -> OafError {
-        self.failed = true;
-        self.pending.clear();
-        error
-    }
-}
-
-#[derive(Clone)]
 struct RouteContext {
     session_id: u16,
     events: mpsc::Sender<GrpcEvent>,
@@ -685,62 +376,6 @@ impl RouteContext {
 // BE32 length plus bytes; the data body is `BE32 seqNo` + `BE32 length` +
 // `length` bytes.
 // ---------------------------------------------------------------------------
-
-/// Client → server: request head (opens the stream).
-const ICDF_CMD_HEAD: u8 = 0x07;
-/// Client → server: request body chunk (`BE32 seqNo`, `BE32 length`, bytes).
-const ICDF_CMD_DATA: u8 = 0x08;
-/// Client → server: half-close, the request side is done.
-const ICDF_CMD_HALF_CLOSE: u8 = 0x09;
-/// Client → server: abandon the stream; it will never be half-closed.
-const ICDF_CMD_CANCEL: u8 = 0x0a;
-/// Server → client: response head.
-const ICDF_CMD_PEER_HEAD: u8 = 0x01;
-/// Server → client: response body chunk, laid out like [`ICDF_CMD_DATA`].
-const ICDF_CMD_PEER_DATA: u8 = 0x02;
-/// Server → client: response trailers (also the observed end of a response).
-const ICDF_CMD_PEER_TRAILER: u8 = 0x03;
-/// Server → client: stream finished.
-const ICDF_CMD_PEER_CLOSE: u8 = 0x04;
-
-/// BE32 length prefix used by the ICDF head body fields.
-fn icdf_length_prefixed(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + bytes.len());
-    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    out.extend_from_slice(bytes);
-    out
-}
-
-/// `head` body: method name, metadata pairs, authority — each length-prefixed.
-fn icdf_head_body(method: &str, metadata: &[(Vec<u8>, Vec<u8>)], authority: &str) -> Vec<u8> {
-    let mut body = icdf_length_prefixed(method.as_bytes());
-    body.extend_from_slice(&(metadata.len() as u32).to_be_bytes());
-    for (name, value) in metadata {
-        body.extend_from_slice(&icdf_length_prefixed(name));
-        body.extend_from_slice(&icdf_length_prefixed(value));
-    }
-    body.extend_from_slice(&icdf_length_prefixed(authority.as_bytes()));
-    body
-}
-
-/// `data` body: `seqNo`, payload length, payload.
-fn icdf_data_body(seq: u32, payload: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(8 + payload.len());
-    body.extend_from_slice(&seq.to_be_bytes());
-    body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    body.extend_from_slice(payload);
-    body
-}
-
-/// Splits a peer `data` body into its payload, mirroring [`icdf_data_body`].
-fn icdf_data_payload(body: &[u8]) -> Option<&[u8]> {
-    if body.len() < 8 {
-        return None;
-    }
-    let length = u32::from_be_bytes(body[4..8].try_into().ok()?) as usize;
-    body.get(8..8usize.checked_add(length)?)
-}
-
 async fn write_icdf_command(
     outbound: &mpsc::Sender<GrpcOutput>,
     session_id: u16,
@@ -760,28 +395,6 @@ struct IcdfServerStream {
     method: String,
     payload: Vec<u8>,
     started: std::time::Instant,
-}
-
-/// Extracts the method name from a `head` body: BE32 length + bytes.
-fn icdf_head_method(body: &[u8]) -> Option<String> {
-    if body.len() < 4 {
-        return None;
-    }
-    let length = u32::from_be_bytes(body[0..4].try_into().ok()?) as usize;
-    let name = body.get(4..4usize.checked_add(length)?)?;
-    String::from_utf8(name.to_vec()).ok()
-}
-
-/// `head` body with key/value metadata pairs.
-fn icdf_head_pairs(pairs: &[(&str, &str)]) -> Vec<u8> {
-    icdf_head_body(
-        "",
-        &pairs
-            .iter()
-            .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
-            .collect::<Vec<_>>(),
-        "",
-    )
 }
 
 /// Sends a response head with the metadata gRPC clients expect.
@@ -1014,24 +627,6 @@ async fn process_client_message(
     }
 }
 
-/// Splits one ICDF DATA payload into gRPC messages.
-///
-/// The phone sends bare protobuf messages (the ICDF frame already carries the
-/// length). A gRPC 5-byte prefix is tolerated for firmware variants that add it.
-fn split_response_messages(payload: &[u8]) -> Result<Vec<Vec<u8>>, OafError> {
-    // A bare protobuf message can never start with tag `0x00` (field number 0
-    // is illegal), so a leading zero means five-byte-prefixed messages. The
-    // decoder walks every frame instead of trusting the first length, which
-    // also splits several messages concatenated in one payload.
-    if payload.len() < GRPC_PREFIX_SIZE || payload[0] != 0 {
-        return Ok(vec![payload.to_vec()]);
-    }
-    let mut decoder = GrpcMessageDecoder::new();
-    let mut messages = decoder.push(payload)?;
-    messages.extend(decoder.finish()?);
-    Ok(messages)
-}
-
 /// Sleeps until `deadline`, or forever when there is nothing to wait for, so a
 /// `select!` arm can stay armed without allocating a timer per iteration.
 async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
@@ -1219,6 +814,7 @@ async fn run_icdf_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icdf::{ICDF_HEADER_SIZE, ICDF_MAGIC};
     use tokio::time::{Duration, timeout};
 
     fn frame(stream_id: u16, command: u8, body: &[u8]) -> Vec<u8> {
