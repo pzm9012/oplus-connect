@@ -3364,7 +3364,16 @@ async fn run_session<F, Fut>(
                         output.bytes.len(),
                         output.session_id
                     );
-                    let sealed = std::env::var("OPLUS_NOTIFICATION_SEALED").as_deref() == Ok("1");
+                    // The reference client keeps the ICDF method table (0x0f)
+                    // in plaintext and seals the call frames of the same
+                    // session (Windows capture 00:09:36: plaintext `cfg rpc
+                    // method`, then three `0x04`-sealed frames on the call).
+                    // `OPLUS_NOTIFICATION_SEALED=1` reproduces that split.
+                    let sealed = std::env::var("OPLUS_NOTIFICATION_SEALED").as_deref() == Ok("1")
+                        && output.bytes.get(9..13).map(|cmd| {
+                            u32::from_be_bytes([cmd[0], cmd[1], cmd[2], cmd[3]])
+                                != u32::from(crate::icdf::ICDF_RPC_METHOD_CONFIG)
+                        }) == Some(true);
                     let built = if sealed {
                         seal_grpc_oaf_frame(
                             output.session_id,

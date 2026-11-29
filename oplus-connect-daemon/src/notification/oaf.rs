@@ -55,7 +55,12 @@ pub const REPLY_MESSAGE_PATH: &str = "IcdfNotificationManager/icdfReplyMessage";
 
 /// gRPC `MethodType` ordinals used by the ICDF method table.
 const RPC_TYPE_UNARY: u16 = 0;
-const RPC_TYPE_SERVER_STREAMING: u16 = 2;
+/// Streaming methods. The official Windows client publishes `type 1` for every
+/// method — streaming ones and unary ones alike (Windows capture, 00:09:36:
+/// `cfg rpc method … type 1, channelId 104, encrypt true`) — so this field is a
+/// transport hint rather than a gRPC `MethodType`. ColorOS 15 accepts 0 and 2
+/// here as well, but matching the reference client keeps the table comparable.
+const RPC_TYPE_SERVER_STREAMING: u16 = 1;
 
 /// Fixed stream ids for the subscriptions so the response router stays simple.
 const ADD_STREAM: u16 = 1;

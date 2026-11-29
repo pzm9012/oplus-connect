@@ -1354,6 +1354,45 @@ Rust 侧：`daemon/src/icdf/`（ICDF 帧与 gRPC 消息编解码，剪贴板与�
      完整复现步骤、smali 依据和修复建议见
      [`coloros15-icdf-notification-bug.md`](coloros15-icdf-notification-bug.md)。
 
+#### 官方客户端的通知链路走 ONet，不是 panta（2026-11-30 抓包结论）
+
+Windows 侧官方客户端（`PC Connect.exe` 14.0.6.190）与 Reno10 Pro 的通知同步
+**走 ONet 配件通道**（Wi-Fi Direct `192.168.137.x:46888`，或蓝牙 RFCOMM ch11），
+与本项目在 panta OAF 会话上建的通知通道不是同一条链路。Wi-Fi Direct 抓包
+（`captures/20261129-2353/net/r2-wifidirect13_*.pcapng`，注意帧带 VLAN 0x8100）
+显示的帧序：
+
+```text
+PC→手机  79B   明文 ICDF 方法表  [transport][0x00]["ICDF"][len][0x0f][count=1]
+                [IcdfNotificationManager/icdfAddNotification][rpcType=1]
+                [channel=104][flags=2]
+PC→手机  174B  密封  [transport][0x04][u64 seq=1][u64 seed][AES-GCM]
+PC→手机  46B   密封  seq=2
+PC→手机  38B   密封  seq=3
+手机→PC  105B  密封  seq=1（响应头）
+手机→PC  453B  密封  seq=2（通知 1）
+手机→PC  541B  密封  seq=3（通知 2），随后 seq 继续递增
+```
+
+要点：
+
+- 方法表是**明文**、只登记被调用的方法、`rpcType=1`（官方对 clipboard 的 unary
+  方法也用 1，所以该字段是传输提示而不是 gRPC `MethodType`）；
+- 调用帧在 ONet 通道上是**密封的**（`[transport][0x04][u64 seq][u64 seed][cipher]`），
+  但 panta 通道方向必须明文——本轮把 panta 调用帧密封后手机立刻回
+  `ICDF.PacketAssemble: invalid msg header flag`，与 §「PC→手机必须发裸 ICDF」
+  记录的历史结论一致，两条通道的加密规则不同；
+- 手机推送的条目大小 450–550 B，与 PC 日志里 `AddNotificationback: RevLen` 的
+  JSON + 小图标字节吻合；批量构建仍会逐条跳过 HardwareBitmap 图标的通知；
+- **增量推送（`onViewBound`）只在 ONet 配件连接存在时生效**：panta-only 连接下
+  新发通知不会触发回调（本轮用 `cmd notification post` 在通知面板打开时验证，
+  手机无 `onViewBound`、无 `sendData`，PC 0 条 Add）。
+
+因此只修 panta 通道最多拿到批量推送；要获得与官方一致的通知体验（含新增/更新
+的实时推送），需要实现 ONet 配件通道（AF.SDK 的 CommonChannel，独立鉴权与加密），
+工作量显著大于本通道。抓包分析全文见
+`workspace/analysis/win-capture/REPORT.md`（解析脚本同目录）。
+
 ---
 ### 9.2 文件
 
