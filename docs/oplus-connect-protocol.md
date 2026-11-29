@@ -1351,6 +1351,8 @@ Rust 侧：`daemon/src/icdf/`（ICDF 帧与 gRPC 消息编解码，剪贴板与�
      `IcdfBuilder` 的硬件 Bitmap 缺陷阻塞**，PC 无法绕过（构建在手机侧、发生在
      invoker 调用之前）。要继续推进，需要（a）用官方 Windows 客户端连同一台手机，
      确认它是否也报同样的 `IcdfBuilder` 异常，或（b）等 SystemUI 修复/换固件。
+     完整复现步骤、smali 依据和修复建议见
+     [`coloros15-icdf-notification-bug.md`](coloros15-icdf-notification-bug.md)。
 
 ---
 ### 9.2 文件
