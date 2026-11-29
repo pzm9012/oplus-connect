@@ -1346,9 +1346,14 @@ Rust 侧：`daemon/src/icdf/`（ICDF 帧与 gRPC 消息编解码，剪贴板与�
   3. PC 后续写入的 ICDF 帧（30 s 心跳）在手机侧仍会积压，直到 OAF 通道重建时才
      被一次性投递（通道重开瞬间手机日志出现多条 `icdfNotifyAlive`）；这条与
      batch 异常相互独立，仍需抓官方 Windows 客户端的实时通知对比帧形态。
-  4. 因此当前真机链路是：**profile/会话/方法表/订阅全部成功，通知内容受手机侧
-     `IcdfBuilder` 的硬件 Bitmap 缺陷阻塞**。要继续推进，需要（a）在 Windows
-     客户端上确认同一台手机是否也触发该异常，或（b）等 SystemUI 修复/换固件。
+  4. **bind 路径本身是通的**：在通知面板打开时触发系统计时器，手机日志出现
+     `SynergyCallBackHelper$onViewBound$1.run(SynergyCallBackHelper.kt:163)` →
+     `IcdfNotificationHelper.onAddNotification(kt:70/83)`，紧接着就是同一个
+     `drawable2Bitmap` 异常。也就是说 PC 的订阅、手机的回调链都正常，
+     唯一失败点是 SystemUI 把通知图标画进软件 Bitmap 的这一句。
+  5. 因此当前真机链路是：**profile/会话/方法表/订阅/回调链全部成功，通知内容受
+     手机侧 `IcdfBuilder` 的硬件 Bitmap 缺陷阻塞**。要继续推进，需要（a）在
+     Windows 客户端上确认同一台手机是否也触发该异常，或（b）等 SystemUI 修复/换固件。
 
 ---
 ### 9.2 文件
