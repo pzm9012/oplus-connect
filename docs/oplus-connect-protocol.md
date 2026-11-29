@@ -1331,17 +1331,24 @@ Rust 侧：`daemon/src/icdf/`（ICDF 帧与 gRPC 消息编解码，剪贴板与�
   SystemUI 日志出现 `recv cmd_server_recv_head … icdfAddNotification`、
   `ServerStream create, streamId 1/3/5`、`writeHeaders`；订阅取消时手机回
   `PC_Synergy-->onConnectCanceled`。
-- 未打通：**通知内容尚未到达 PC**。观察到两个手机侧行为：
-  1. 收到订阅后 SystemUI 会跑一次全量 `syncNotifications`；本轮在
+- 未打通：**通知内容尚未到达 PC**。2026-11-29 晚做了一轮受控实验，结论如下：
+  1. SystemUI 收到订阅后跑一次全量 `syncNotifications`，在
      `IcdfBuilder.drawable2Bitmap` 抛
      `IllegalArgumentException: Software rendering doesn't support hardware bitmaps`
-     （通知图标是硬件 Bitmap），异常穿出 `syncNotifications$1.run`，
-     该批推送整体中断；同一通话里后续通知也不再触发（HandlerThread 疑似已结束）。
-     这是手机侧实现问题，PC 无法规避，需要先清掉图标异常的常驻通知或等固件修复。
-  2. 除订阅那一批之外，PC 后续写入的 ICDF 帧（如 30 s 心跳）在手机侧会积压，
-     直到 OAF 通道重建时才被一次性投递（手机日志在通道重开瞬间才出现多条
-     `icdfNotifyAlive`）。因此实时推送依赖手机侧 transport 何时读帧，
-     仍需抓一次官方 Windows 客户端的实时通知来对比帧形态。
+     （该函数用软件 `Canvas` 绘制 `BitmapDrawable`，而系统图标路径给的是硬件
+     Bitmap）。异常穿出 `syncNotifications$1.run`，同一通知会话里之后不再出现
+     `PC_Synergy` 的推送回调，工作 HandlerThread 随该未捕获异常结束。
+  2. 逐个排除验证过：集合里只剩 `com.coloros.oshare` 的常驻通知（图标是
+     `Icon(typ=RESOURCE)`）时仍抛同一异常；把带 `Icon(typ=BITMAP 168x168)` 的
+     抖音/多邻国通知清掉、只留 shell 通知时不再抛异常，但 `syncNotifications`
+     没有可推送条目（shell 通知不在 batch 里），因此也没有推送。也就是说
+     **该固件上只要 batch 里有真实应用通知，构建就大概率抛异常**，与 PC 侧无关。
+  3. PC 后续写入的 ICDF 帧（30 s 心跳）在手机侧仍会积压，直到 OAF 通道重建时才
+     被一次性投递（通道重开瞬间手机日志出现多条 `icdfNotifyAlive`）；这条与
+     batch 异常相互独立，仍需抓官方 Windows 客户端的实时通知对比帧形态。
+  4. 因此当前真机链路是：**profile/会话/方法表/订阅全部成功，通知内容受手机侧
+     `IcdfBuilder` 的硬件 Bitmap 缺陷阻塞**。要继续推进，需要（a）在 Windows
+     客户端上确认同一台手机是否也触发该异常，或（b）等 SystemUI 修复/换固件。
 
 ---
 ### 9.2 文件
