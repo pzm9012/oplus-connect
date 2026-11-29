@@ -513,6 +513,132 @@ mod tests {
         assert!(proto::empty_message().is_empty());
     }
 
+    /// Builds the protobuf a ColorOS 15 phone streams for one notification.
+    fn encoded_notification() -> Vec<u8> {
+        fn varint(value: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::icdf::encode_varint(value, &mut out);
+            out
+        }
+        fn field(number: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = varint(u64::from(number << 3 | 2));
+            out.extend_from_slice(&varint(payload.len() as u64));
+            out.extend_from_slice(payload);
+            out
+        }
+        let string_value = |text: &str| {
+            let mut out = vec![0x0a];
+            out.extend_from_slice(&varint(text.len() as u64));
+            out.extend_from_slice(text.as_bytes());
+            out
+        };
+        let header = [
+            field(1, &string_value("抖音")),
+            field(3, &{
+                let mut when = vec![0x08];
+                when.extend_from_slice(&varint(1_795_944_486_031));
+                when
+            }),
+        ]
+        .concat();
+        let contracted = [
+            field(1, &string_value("浩辰")),
+            field(2, &string_value("3条未读私信")),
+        ]
+        .concat();
+        [
+            field(1, &string_value("com.ss.android.ugc.aweme")),
+            field(
+                4,
+                &string_value("0|com.ss.android.ugc.aweme|537|null|10304"),
+            ),
+            field(5, &header),
+            field(6, &contracted),
+        ]
+        .concat()
+    }
+
+    fn router() -> (
+        Router,
+        mpsc::Receiver<crate::icdf::GrpcOutput>,
+        mpsc::Receiver<NotificationEvent>,
+    ) {
+        let (outbound_tx, outbound_rx) = mpsc::channel(8);
+        let (events_tx, events_rx) = mpsc::channel(8);
+        let mut router = Router {
+            streams: std::collections::HashMap::new(),
+            outbound: outbound_tx,
+            events: events_tx,
+            session_id: 7,
+            next_stream: FIRST_UNARY_STREAM,
+        };
+        router
+            .streams
+            .insert(ADD_STREAM, Stream::Subscription(Subscription::Add));
+        router
+            .streams
+            .insert(DELETE_STREAM, Stream::Subscription(Subscription::Delete));
+        (router, outbound_rx, events_rx)
+    }
+
+    #[tokio::test]
+    async fn add_stream_yields_a_decoded_notification() {
+        let (mut router, _outbound, mut events) = router();
+        let body = icdf_data_body(0, &encoded_notification());
+        router
+            .handle(ADD_STREAM, ICDF_CMD_PEER_DATA, &body)
+            .await
+            .unwrap();
+        match events.try_recv().expect("one event") {
+            NotificationEvent::Add { notification, .. } => {
+                assert_eq!(
+                    notification.key,
+                    "0|com.ss.android.ugc.aweme|537|null|10304"
+                );
+                assert_eq!(notification.title, "浩辰");
+                assert_eq!(notification.content, "3条未读私信");
+                assert_eq!(notification.display_label(), "抖音");
+                assert_eq!(notification.when_ms, 1_795_944_486_031);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_stream_yields_the_key() {
+        let (mut router, _outbound, mut events) = router();
+        let mut value = vec![0x0a, 4];
+        value.extend_from_slice(b"0|xy");
+        let body = icdf_data_body(0, &value);
+        router
+            .handle(DELETE_STREAM, ICDF_CMD_PEER_DATA, &body)
+            .await
+            .unwrap();
+        match events.try_recv().expect("one event") {
+            NotificationEvent::Delete { key, .. } => assert_eq!(key, "0|xy"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unary_replies_do_not_emit_notifications() {
+        let (mut router, _outbound, mut events) = router();
+        router.streams.insert(101, Stream::Unary);
+        let body = icdf_data_body(0, &encoded_notification());
+        router.handle(101, ICDF_CMD_PEER_DATA, &body).await.unwrap();
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_close_stops_routing_the_subscription() {
+        let (mut router, _outbound, _events) = router();
+        router
+            .handle(ADD_STREAM, ICDF_CMD_PEER_CLOSE, &[])
+            .await
+            .unwrap();
+        assert!(!router.streams.contains_key(&ADD_STREAM));
+    }
+
     #[test]
     fn unary_stream_ids_advance_by_two() {
         // Mirrors the `Router::open` update so a wrapped id cannot collide with
