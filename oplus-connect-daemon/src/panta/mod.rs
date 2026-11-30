@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use aes_gcm::{
     Aes128Gcm, Nonce,
@@ -502,31 +502,14 @@ static DBR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// drops frames whose sequence is outside its receive window, so this cannot
 /// be omitted even though the ciphertext is self-describing.
 ///
-/// Entries are dropped when their gRPC route closes (`forget_delivery_sequence`).
-/// Even if one is missed the map stays bounded: session ids come from
-/// [`allocate_session_id`], so at most 1019 keys can exist.
-static DBR_DELIVERY_SEQUENCE: LazyLock<Mutex<HashMap<u16, u16>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Locks the delivery-sequence map, recovering from a poisoned mutex: the value
-/// is a counter, so a panic elsewhere must not take the whole session down.
-fn delivery_sequences() -> std::sync::MutexGuard<'static, HashMap<u16, u16>> {
-    DBR_DELIVERY_SEQUENCE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn next_delivery_sequence(session_id: u16) -> u16 {
-    let mut sequences = delivery_sequences();
+/// The map is scoped to one `run_session`: session ids are only unique per
+/// connection, so a process-wide map lets two phones that picked the same id
+/// interleave counters and reset each other when one route closes.
+fn next_delivery_sequence(sequences: &mut HashMap<u16, u16>, session_id: u16) -> u16 {
     let next = sequences.entry(session_id).or_insert(0);
     let value = *next;
     *next = value.wrapping_add(1);
     value
-}
-
-/// Drops the counter of a session whose route has closed.
-fn forget_delivery_sequence(session_id: u16) {
-    delivery_sequences().remove(&session_id);
 }
 
 fn next_dbr_sequence() -> u64 {
@@ -732,6 +715,7 @@ fn seal_grpc_oaf_frame(
     ksc: Option<&[u8]>,
     client_rc2: &[u8; 8],
     server_rc2: &[u8; 8],
+    delivery_sequences: &mut HashMap<u16, u16>,
 ) -> std::io::Result<Vec<u8>> {
     let sequence = next_dbr_sequence();
     let (key, iv, aad) = business_key(ksc, client_rc2, server_rc2, &sequence.to_be_bytes())
@@ -748,7 +732,8 @@ fn seal_grpc_oaf_frame(
         .map_err(|_| std::io::Error::other("cannot seal clipboard gRPC frame"))?;
     let mut body = Vec::with_capacity(13 + encrypted.len());
     body.extend_from_slice(&encode_transport_header(session_id, 0));
-    body.extend_from_slice(&next_delivery_sequence(session_id).to_be_bytes());
+    let delivery = next_delivery_sequence(delivery_sequences, session_id);
+    body.extend_from_slice(&delivery.to_be_bytes());
     body.push(0x04);
     body.extend_from_slice(&sequence.to_be_bytes());
     body.extend_from_slice(&encrypted);
@@ -2252,9 +2237,10 @@ fn parse_registered_services(body: &[u8]) -> Option<Vec<RegisteredService>> {
     let mut cursor = 10;
     let mut services = Vec::new();
     match body[3] {
-        // PC registration: `serviceName;;` NUL count, then count entries of
-        // (agent u16, profile ';', capabilities[5]).
-        0x02 => {
+        // Registration (`0x02` from the PC, `0x03` from the phone): a
+        // NUL-terminated name, an entry count, then per entry (agent u16,
+        // profile ';', capabilities[5]).
+        0x02 | 0x03 => {
             let group_count = u16::from_be_bytes([body[8], body[9]]) as usize;
             for _ in 0..group_count {
                 let name_end = body.get(cursor..)?.iter().position(|byte| *byte == 0)? + cursor;
@@ -2262,37 +2248,6 @@ fn parse_registered_services(body: &[u8]) -> Option<Vec<RegisteredService>> {
                     .ok()?
                     .to_string();
                 cursor = name_end + 1;
-                let count = *body.get(cursor)? as usize;
-                cursor += 1;
-                for _ in 0..count {
-                    let agent = u16::from_be_bytes([*body.get(cursor)?, *body.get(cursor + 1)?]);
-                    cursor += 2;
-                    let profile_end =
-                        body.get(cursor..)?.iter().position(|byte| *byte == b';')? + cursor;
-                    let profile = std::str::from_utf8(&body[cursor..profile_end])
-                        .ok()?
-                        .to_string();
-                    cursor = profile_end + 1;
-                    let capabilities: [u8; 5] = body.get(cursor..cursor + 5)?.try_into().ok()?;
-                    cursor += 5;
-                    services.push(RegisteredService {
-                        service_name: service_name.clone(),
-                        agent,
-                        profile,
-                        capabilities,
-                    });
-                }
-            }
-        }
-        // Phone registration: app-id/digest groups, each with its own entries.
-        0x03 => {
-            let group_count = u16::from_be_bytes([body[8], body[9]]) as usize;
-            for _ in 0..group_count {
-                let app_end = body.get(cursor..)?.iter().position(|byte| *byte == 0)? + cursor;
-                let service_name = std::str::from_utf8(&body[cursor..app_end])
-                    .ok()?
-                    .to_string();
-                cursor = app_end + 1;
                 let count = *body.get(cursor)? as usize;
                 cursor += 1;
                 for _ in 0..count {
@@ -2349,16 +2304,22 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// Opt-in only; records contain decrypted clipboard and notification payloads.
-fn protocol_log_path(filename: &str) -> Option<std::path::PathBuf> {
+fn protocol_log_dir() -> Option<&'static std::path::Path> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    let dir = DIR
-        .get_or_init(|| {
-            std::env::var_os("OPLUS_PROTOCOL_LOG_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map(std::path::PathBuf::from)
-        })
-        .as_ref()?;
-    Some(dir.join(filename))
+    DIR.get_or_init(|| {
+        std::env::var_os("OPLUS_PROTOCOL_LOG_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .as_deref()
+}
+
+fn protocol_log_enabled() -> bool {
+    protocol_log_dir().is_some()
+}
+
+fn protocol_log_path(filename: &str) -> Option<std::path::PathBuf> {
+    Some(protocol_log_dir()?.join(filename))
 }
 
 fn append_protocol_log(filename: &str, line: &str) {
@@ -2395,7 +2356,9 @@ async fn write_frame(sock: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
     frame.extend_from_slice(body);
     // Full transcript of what we send, for diffing against a successful
     // Windows session (`/tmp/oppo-bus-tx.log`).
-    append_protocol_log("oppo-bus-tx.log", &hex(body));
+    if protocol_log_enabled() {
+        append_protocol_log("oppo-bus-tx.log", &hex(body));
+    }
     sock.write_all(&frame).await
 }
 
@@ -2658,10 +2621,10 @@ async fn run_session<F, Fut>(
     let mut clipboard_selection_sent = false;
     let mut clipboard_registration_sent = false;
     let mut clipboard_agent_answered = false;
+    let mut delivery_sequences: HashMap<u16, u16> = HashMap::new();
     let mut clipboard_session_requested = false;
     let mut clipboard_session_confirmed = false;
     let mut clipboard_client_bound = false;
-    let mut clipboard_client_stream_opened = false;
     let mut clipboard_provider_session: Option<u16> = None;
     // Delivery-sequence state for the phone-initiated provider session. The
     // phone numbers its reliable ICDF frames from 0 and retransmits the same
@@ -2734,7 +2697,14 @@ async fn run_session<F, Fut>(
     let mut grpc_routes: HashMap<u16, GrpcRouteHandle> = HashMap::new();
     let mut last_heartbeat = std::time::Instant::now();
     let inject_text = std::env::var("OPLUS_CLIPBOARD_INJECT").ok();
+    // Two parsers on purpose: the inject path uses `configured_session` (decimal
+    // or 0x-prefixed), the push path keeps the legacy hex-only format. Both are
+    // cached once instead of re-reading the variable per push.
     let inject_session = configured_session("OPLUS_CLIPBOARD_SESSION").unwrap_or(local_session);
+    let clipboard_push_session = std::env::var("OPLUS_CLIPBOARD_SESSION")
+        .ok()
+        .and_then(|value| u16::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok())
+        .unwrap_or(local_session);
     let inject_delay = std::env::var("OPLUS_CLIPBOARD_INJECT_DELAY_SECS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -3281,6 +3251,7 @@ async fn run_session<F, Fut>(
                         ksc.as_deref(),
                         &client_rc2,
                         &server_rc2,
+                        &mut delivery_sequences,
                     ) {
                         Ok(frame) => {
                             if let Err(error) = write_frame(&mut sock, &frame).await {
@@ -3355,7 +3326,7 @@ async fn run_session<F, Fut>(
                             clipboard_provider_session = None;
                             clipboard_provider_acked_seq = None;
                         }
-                        forget_delivery_sequence(session_id);
+                        delivery_sequences.remove(&session_id);
                         info!(
                             "panta[{}]: clipboard gRPC route session={} closed",
                             peer, session_id
@@ -3455,7 +3426,6 @@ async fn run_session<F, Fut>(
                             return;
                         }
                         clipboard_session_requested = true;
-                        clipboard_client_stream_opened = true;
                         info!(
                             "panta[{}]: requested clipboard gRPC session={} agent={:#06x}->{:#06x} after DBS settle",
                             peer, clipboard_session, LOCAL_CLIPBOARD_CONSUMER_AGENT, peer_agent
@@ -3569,13 +3539,7 @@ async fn run_session<F, Fut>(
                         let session_id = if std::mem::take(&mut clipboard_snapshot) {
                             local_session
                         } else {
-                            std::env::var("OPLUS_CLIPBOARD_SESSION")
-                                .ok()
-                                .and_then(|value| {
-                                    u16::from_str_radix(value.trim().trim_start_matches("0x"), 16)
-                                        .ok()
-                                })
-                                .unwrap_or(local_session)
+                            clipboard_push_session
                         };
                         // Clipboard/notification data use the unite session;
                         // the separate oshare session is for file/share APIs.
@@ -3615,7 +3579,9 @@ async fn run_session<F, Fut>(
         buf.extend_from_slice(&chunk[..read]);
 
         while let Some(body) = take_frame(&mut buf) {
-            append_protocol_log("oppo-bus-rx.log", &hex(&body));
+            if protocol_log_enabled() {
+                append_protocol_log("oppo-bus-rx.log", &hex(&body));
+            }
             let session_hint = body_session_hint(&body);
             let business_slices = sealed_business_slices(&body);
             let is_business_frame = business_slices.is_some()
@@ -4107,7 +4073,6 @@ async fn run_session<F, Fut>(
                                                     return;
                                                 }
                                                 clipboard_session_requested = true;
-                                                clipboard_client_stream_opened = true;
                                                 info!(
                                                     "panta[{}]: requested clipboard gRPC session={} agent={:#06x}->{:#06x} after ICDF ready",
                                                     peer,
@@ -4672,28 +4637,6 @@ async fn run_session<F, Fut>(
                             warn!("panta[{}]: cannot send agent frame: {}", peer, error);
                             return;
                         }
-                    }
-                    // The phone's own clipboard client opens the OAF stream with
-                    // `[transport(control=1)][0x01 0x00 0x00]` right after the SC
-                    // response. Its `OafCommonChannelServer` only builds the netty
-                    // channel (and therefore `GrpcServerTransport`) once the peer
-                    // client sends the same frame, so mirror it on the session we
-                    // opened as the initiator.
-                    if clipboard_session_confirmed && !clipboard_client_stream_opened {
-                        clipboard_client_stream_opened = true;
-                        let mut open = encode_transport_header(clipboard_session, 1).to_vec();
-                        open.extend_from_slice(&[0x01, 0x00, 0x00]);
-                        if let Err(error) = write_frame(&mut sock, &open).await {
-                            warn!(
-                                "panta[{}]: cannot open clipboard OAF stream: {}",
-                                peer, error
-                            );
-                            return;
-                        }
-                        info!(
-                            "panta[{}]: opened clipboard OAF stream on session={}",
-                            peer, clipboard_session
-                        );
                     }
                     if !replies.is_empty() {
                         info!("panta[{}]: replied to agent frame sub={:#04x}", peer, sub);
@@ -5275,8 +5218,15 @@ mod tests {
         let client_rc2 = [0x11u8; 8];
         let server_rc2 = [0x22u8; 8];
         let payload = b"ICDF\0\0\0\x06\0\x01\x04";
-        let frame =
-            seal_grpc_oaf_frame(614, payload, Some(&ksc), &client_rc2, &server_rc2).unwrap();
+        let frame = seal_grpc_oaf_frame(
+            614,
+            payload,
+            Some(&ksc),
+            &client_rc2,
+            &server_rc2,
+            &mut HashMap::new(),
+        )
+        .unwrap();
         // `[transport][u16 delivery sequence][0x04][u64 seed][cipher]`
         assert_eq!(frame[4], 0x04);
         let (key, iv, aad) =
