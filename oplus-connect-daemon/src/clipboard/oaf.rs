@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 /// OAF service profile advertised by ColorOS 15.
 pub const CLIPBOARD_SERVICE_PROFILE: &str = "app:clipboardservice";
@@ -626,27 +626,30 @@ impl RouteContext {
 
         // Notify even when the platform write failed: the main loop must still
         // install the echo guard for text that may already be on the clipboard.
-        let preview = text
-            .char_indices()
-            .nth(120)
-            .map_or(text.as_str(), |(index, _)| &text[..index]);
         // The phone re-pushes its clipboard for every Ready poll, so log repeats
         // at debug level instead of spamming one INFO line every few seconds.
+        // The text itself stays out of the default log: only its length and a
+        // trace-level preview.
         if already_local {
             debug!(
-                "clipboard[{}]: remote text repeat ({}B): {}",
+                "clipboard[{}]: remote text repeat ({}B)",
                 self.session_id,
-                text.len(),
-                preview
+                text.len()
             );
         } else {
             info!(
-                "clipboard[{}]: remote text ({}B): {}",
+                "clipboard[{}]: remote text ({}B)",
                 self.session_id,
-                text.len(),
-                preview
+                text.len()
             );
         }
+        trace!(
+            "clipboard[{}]: remote text preview: {}",
+            self.session_id,
+            text.char_indices()
+                .nth(120)
+                .map_or(text.as_str(), |(index, _)| &text[..index])
+        );
         // A repeat of text the local clipboard already holds must not wake GUI
         // and IPC subscribers again on every Ready poll.
         if !already_local && let Some(broadcaster) = &self.broadcaster {
@@ -735,7 +738,7 @@ fn icdf_data_payload(body: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let length = u32::from_be_bytes(body[4..8].try_into().ok()?) as usize;
-    body.get(8..8 + length)
+    body.get(8..8usize.checked_add(length)?)
 }
 
 async fn write_icdf_command(
@@ -765,7 +768,7 @@ fn icdf_head_method(body: &[u8]) -> Option<String> {
         return None;
     }
     let length = u32::from_be_bytes(body[0..4].try_into().ok()?) as usize;
-    let name = body.get(4..4 + length)?;
+    let name = body.get(4..4usize.checked_add(length)?)?;
     String::from_utf8(name.to_vec()).ok()
 }
 
@@ -1016,11 +1019,11 @@ async fn process_client_message(
 /// The phone sends bare protobuf messages (the ICDF frame already carries the
 /// length). A gRPC 5-byte prefix is tolerated for firmware variants that add it.
 fn split_response_messages(payload: &[u8]) -> Result<Vec<Vec<u8>>, OafError> {
-    let prefixed = payload.len() >= GRPC_PREFIX_SIZE
-        && payload[0] == 0
-        && u32::from_be_bytes(payload[1..GRPC_PREFIX_SIZE].try_into().unwrap()) as usize
-            == payload.len() - GRPC_PREFIX_SIZE;
-    if !prefixed {
+    // A bare protobuf message can never start with tag `0x00` (field number 0
+    // is illegal), so a leading zero means five-byte-prefixed messages. The
+    // decoder walks every frame instead of trusting the first length, which
+    // also splits several messages concatenated in one payload.
+    if payload.len() < GRPC_PREFIX_SIZE || payload[0] != 0 {
         return Ok(vec![payload.to_vec()]);
     }
     let mut decoder = GrpcMessageDecoder::new();
@@ -1295,6 +1298,16 @@ mod tests {
             vec![vec![0x0a, 0x02, b'h', b'i']]
         );
         assert!(split_response_messages(&[]).is_ok());
+
+        // Several prefixed messages in one payload must all survive.
+        let mut two = vec![0x00, 0x00, 0x00, 0x00, 0x04];
+        two.extend_from_slice(&[0x0a, 0x02, b'h', b'i']);
+        two.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x03]);
+        two.extend_from_slice(&[0x12, 0x01, b'x']);
+        assert_eq!(
+            split_response_messages(&two).unwrap(),
+            vec![vec![0x0a, 0x02, b'h', b'i'], vec![0x12, 0x01, b'x']]
+        );
     }
 
     #[test]
