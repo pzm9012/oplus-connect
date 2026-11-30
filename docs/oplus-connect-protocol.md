@@ -1143,13 +1143,13 @@ ICDF 帧 = "ICDF" | BE32 size(= 3 + bodyLen) | BE16 streamId | u8 cmd | cmd body
     （`body[2] & 0x04` 表示业务帧、种子取 `body[3..11]`、密文取 `body[11..]`），
     ColorOS 15 的帧因此被误判：序号 < `0x0100` 时 `body[2]` 恰为 `0x00`，整帧
     不被识别为业务帧而丢弃；加了 `body[3] == 0x01` 这类中间启发式后，序号 ≥
-    `0x0100` 的帧又会按错误偏移解密，日志表现为 `GCM tag mismatch` +
-    `decrypts with seq at 5..13` 的告警。正确的判据是加密标记恒在索引 4：
+    `0x0100` 的帧又会按错误偏移解密，日志表现为 `GCM tag mismatch`。
+    正确的判据是加密标记恒在索引 4：
     `body[4] == 0x04` → 种子 `5..13`、密文 `13..`；`body[2] & 0x04` 仍保留给
     ColorOS 16/17 的 legacy DBS 布局。
   * 排障：该 bug 的触发计数是**入站**帧的送达序号（`body[2..4]`），不是本端
-    `next_delivery_sequence` 的出站计数；出现 `GCM tag mismatch` 并伴随
-    `decrypts with seq at …` 时应先怀疑 layout 判定。
+    `next_delivery_sequence` 的出站计数；出现 `GCM tag mismatch` 时应先怀疑
+    layout 判定。
   * 手机→PC 的触发开关 `OPLUS_CLIPBOARD_READY_REPEAT_SECS`：默认 2 秒重发一次
     `IcdfStatus=Ready`（手机侧 `isClipDataRepeat` 去重，内容不变不重发）；
     设为 `0` 可关闭。

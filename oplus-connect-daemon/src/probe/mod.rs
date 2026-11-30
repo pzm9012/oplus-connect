@@ -1252,7 +1252,7 @@ mod tests {
             assert_eq!(incoming_len(&query[..end]).unwrap(), None);
         }
         assert_eq!(incoming_len(query).unwrap(), Some(query.len()));
-        let ping = b"PING * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nPDID: 50D83BD6E082\r\n\r\n";
+        let ping = b"PING * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nPDID: 001122334455\r\n\r\n";
         for end in 0..ping.len() {
             assert_eq!(
                 incoming_len(&ping[..end]).unwrap(),
@@ -1305,7 +1305,7 @@ mod tests {
         let _guard = PEER_TEST_LOCK.lock().await;
         let (mut client, task, _, _) = start_control().await;
         client
-            .write_all(b"PING * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nPDID: 50D83BD6E082\r\n\r\n")
+            .write_all(b"PING * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nPDID: 001122334455\r\n\r\n")
             .await
             .unwrap();
         let mut response = Vec::new();
@@ -1340,7 +1340,7 @@ mod tests {
         let _guard = PEER_TEST_LOCK.lock().await;
         let approval_timeout = Duration::from_millis(200);
         let (mut client, task, _, _) = start_control_with_timeout(approval_timeout).await;
-        let ping = b"PING * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nPDID: 50D83BD6E082\r\n\r\n";
+        let ping = b"PING * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nPDID: 001122334455\r\n\r\n";
 
         for round in 0..2 {
             client.write_all(ping).await.unwrap();
