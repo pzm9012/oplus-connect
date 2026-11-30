@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::clipboard::oaf::{
     DEFAULT_CHANNEL_CAPACITY, GrpcCommand, GrpcEvent, GrpcOutput, OafGrpcRoute,
@@ -125,6 +125,41 @@ pub fn decode_transport_header(header: [u8; 2]) -> Option<(u16, u8)> {
     Some((session, control))
 }
 
+/// Session hint of an OAF body; `None` when the body is too short to carry a
+/// transport header. Callers must not index `body[0..2]` directly: a peer can
+/// send a zero- or one-byte frame.
+fn body_session_hint(body: &[u8]) -> Option<u16> {
+    decode_transport_header([*body.first()?, *body.get(1)?]).map(|(session, _)| session)
+}
+
+/// Splits a sealed business frame into its 8-byte sequence seed and ciphertext.
+///
+/// Two layouts reach this code:
+///   legacy DBS:  `[transport][u8 flags(0x04)][u64 seed][cipher]`
+///   ColorOS 15:  `[transport][u16 delivery][0x04][u64 seed][cipher]`
+/// The ColorOS 15 layout carries a 2-byte delivery counter in front of the
+/// marker, so the marker sits at index 4 and the seed at 5..13. Matching only
+/// the legacy position made every frame whose delivery counter was >= 0x0100
+/// look like a control frame and dropped the phone's copyToClip with a GCM tag
+/// mismatch. Truncated frames (shorter than seed + GCM tag) return `None`
+/// instead of panicking on the slice.
+fn sealed_business_slices(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    const GCM_TAG_LEN: usize = 16;
+    if body.get(4) == Some(&0x04) {
+        if body.len() < 13 + GCM_TAG_LEN {
+            return None;
+        }
+        Some((&body[5..13], &body[13..]))
+    } else if body.get(2).is_some_and(|flags| flags & 0x04 != 0) {
+        if body.len() < 11 + GCM_TAG_LEN {
+            return None;
+        }
+        Some((&body[3..11], &body[11..]))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ConfirmedBusinessSessions {
     local: (u16, bool),
@@ -160,6 +195,14 @@ fn configured_session(name: &str) -> Option<u16> {
         })
         .map(|value| value & 0x03ff)
         .filter(|value| *value > 4)
+}
+
+/// True when `seq` is at or behind `acked` in the u16 delivery window. A plain
+/// `seq <= acked` comparison drops every frame after the counter wraps past
+/// 65535, because `0 <= 65535`.
+fn is_duplicate_seq(seq: u16, acked: u16) -> bool {
+    let delta = seq.wrapping_sub(acked);
+    delta == 0 || delta >= 0x8000
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3510,7 +3553,14 @@ async fn run_session<F, Fut>(
                                 last_clipboard.as_ref().map_or(0, |text| text.len())
                             );
                         } else {
-                            pending_clipboard = crate::platform::clipboard::request_read();
+                            // The gRPC command queue is full: retry on the next
+                            // poll tick instead of re-reading the clipboard in a
+                            // tight loop.
+                            debug!(
+                                "panta[{}]: clipboard gRPC session={} queue full, retrying",
+                                peer, clipboard_session
+                            );
+                            pending_clipboard = None;
                         }
                     } else if clipboard_enabled
                         && local_session_confirmed
@@ -3566,12 +3616,9 @@ async fn run_session<F, Fut>(
 
         while let Some(body) = take_frame(&mut buf) {
             append_protocol_log("oppo-bus-rx.log", &hex(&body));
-            let session_hint = decode_transport_header([body[0], body[1]]).map(|(s, _)| s);
-            let is_business_frame = body.len() > 11
-                && (body[2] & 0x04 != 0
-                    // Sealed business frames carry the 0x04 encryption marker
-                    // after the 2-byte delivery sequence, i.e. at body[4].
-                    || body.get(4) == Some(&0x04))
+            let session_hint = body_session_hint(&body);
+            let business_slices = sealed_business_slices(&body);
+            let is_business_frame = business_slices.is_some()
                 && session_hint.is_some_and(|session| {
                     accepts_business_session(
                         session,
@@ -3902,53 +3949,32 @@ async fn run_session<F, Fut>(
                     // AES-128-GCM; key/iv/aad derived from the KSC plus the
                     // per-frame 8-byte sequence (protocol doc §7.3). Reserved
                     // sessions 1/2/4 are the plaintext OAF control frames.
-                    let (session_id, _) =
-                        decode_transport_header([body[0], body[1]]).expect("guard checked");
-                    // Two sealed layouts reach this code:
-                    //   legacy DBS:  `[transport][u8 flags(0x04)][u64 seed][cipher]`
-                    //   ColorOS 15:  `[transport][u16 delivery][0x04][u64 seed][cipher]`
-                    // The ColorOS 15 layout carries a 2-byte delivery counter in
-                    // front of the marker, so the marker is at index 4 and the seed
-                    // at 5..13. Matching only the legacy position made every frame
-                    // whose delivery counter was ≥ 0x0100 look like a control frame
-                    // and dropped the phone's copyToClip with a GCM tag mismatch.
-                    let (seq_start, cipher_start) = if body.get(4) == Some(&0x04) {
-                        (5, 13)
-                    } else {
-                        (3, 11)
-                    };
-                    match business_key(
-                        ksc.as_deref(),
-                        &client_rc2,
-                        &server_rc2,
-                        &body[seq_start..cipher_start],
-                    ) {
+                    let session_id = body_session_hint(&body).expect("guard checked");
+                    let (sequence, ciphertext) = business_slices.expect("guard checked");
+                    match business_key(ksc.as_deref(), &client_rc2, &server_rc2, sequence) {
                         Some((key, iv, aad)) => {
                             let cipher = Aes128Gcm::new_from_slice(&key).expect("AES-128 key");
                             let payload = aes_gcm::aead::Payload {
-                                msg: &body[cipher_start..],
+                                msg: ciphertext,
                                 aad: &aad,
                             };
                             match cipher.decrypt(&Nonce::from(iv), payload) {
                                 Ok(plain) => {
                                     // Ack the phone's reliable frame with the
                                     // control payload the SDK parses in
-                                    // `ws/d$a.b`: `02 count (start,end)*`.
+                                    // `ws/d$a.b`: `[0x01][seq_hi][seq_lo]`, e.g.
+                                    // `01 00 03`.
                                     let mut duplicate = false;
                                     if clipboard_provider_session == Some(session_id) {
                                         let seq = u16::from_be_bytes([body[2], body[3]]);
                                         duplicate = clipboard_provider_acked_seq
-                                            .is_some_and(|acked| seq <= acked);
-                                        // `02 01 <start> <end>` acknowledges the
-                                        // delivery sequence of this frame. Re-ack
-                                        // every retransmission: the first ack can
-                                        // race the phone's transport setup, and
+                                            .is_some_and(|acked| is_duplicate_seq(seq, acked));
+                                        // Re-ack every retransmission: the first ack
+                                        // can race the phone's transport setup, and
                                         // skipping duplicates lets its 10 s retry
                                         // timer expire and drop the channel.
                                         let mut ack =
                                             encode_transport_header(session_id, 1).to_vec();
-                                        // Observed phone acks are three bytes:
-                                        // `[0x01][seq_hi][seq_lo]`, e.g. `01 00 03`.
                                         ack.extend_from_slice(&[
                                             0x01,
                                             (seq >> 8) as u8,
@@ -4408,40 +4434,6 @@ async fn run_session<F, Fut>(
                                     }
                                 }
                                 Err(_) => {
-                                    if clipboard_provider_session == Some(session_id) {
-                                        for (label, start) in
-                                            [("3..11", 3usize), ("4..12", 4), ("5..13", 5)]
-                                        {
-                                            let Some(seq) = body.get(start..start + 8) else {
-                                                continue;
-                                            };
-                                            let Some((key, iv, aad)) = business_key(
-                                                ksc.as_deref(),
-                                                &client_rc2,
-                                                &server_rc2,
-                                                seq,
-                                            ) else {
-                                                continue;
-                                            };
-                                            let cipher =
-                                                Aes128Gcm::new_from_slice(&key).expect("key");
-                                            let payload = aes_gcm::aead::Payload {
-                                                msg: &body[start + 8..],
-                                                aad: &aad,
-                                            };
-                                            if let Ok(plain) =
-                                                cipher.decrypt(&Nonce::from(iv), payload)
-                                            {
-                                                warn!(
-                                                    "panta[{}]: clipboard provider session={} decrypts with seq at {}: {}",
-                                                    peer,
-                                                    session_id,
-                                                    label,
-                                                    hex(&plain[..plain.len().min(96)])
-                                                );
-                                            }
-                                        }
-                                    }
                                     warn!(
                                         "panta[{}]: session={} GCM tag mismatch ({}B)",
                                         peer,
@@ -4762,9 +4754,7 @@ async fn run_session<F, Fut>(
                     }
                 }
                 Some(_other) => {
-                    let session_id = decode_transport_header([body[0], *body.get(1).unwrap_or(&0)])
-                        .map(|(session, _)| session)
-                        .unwrap_or(0xffff);
+                    let session_id = body_session_hint(&body).unwrap_or(0xffff);
                     info!(
                         "panta[{}]: service frame session={} sub={:#04x} len={} hex={}",
                         peer,
@@ -6193,6 +6183,51 @@ mod tests {
             None,
             "version must be zero"
         );
+        assert_eq!(body_session_hint(&[]), None);
+        assert_eq!(body_session_hint(&[0x09]), None);
+        assert_eq!(body_session_hint(&[0x09, 0x98]), Some(614));
+        assert_eq!(body_session_hint(&[0x20, 0x00]), None);
+    }
+
+    #[test]
+    fn take_frame_accepts_zero_and_one_byte_bodies() {
+        let mut buf = vec![0x00, 0x00, 0x00, 0x01, 0xaa];
+        assert_eq!(take_frame(&mut buf), Some(Vec::new()));
+        assert_eq!(take_frame(&mut buf), Some(vec![0xaa]));
+        assert_eq!(take_frame(&mut buf), None);
+    }
+
+    #[test]
+    fn sealed_business_slices_rejects_truncated_frames() {
+        // ColorOS 15 layout: transport, delivery, 0x04 marker, seed, ciphertext.
+        let mut coloros = vec![0u8; 2];
+        coloros.extend_from_slice(&[0x00, 0x07, 0x04]);
+        coloros.extend_from_slice(&[0x11; 8]);
+        coloros.extend_from_slice(&[0x22; 16]);
+        assert_eq!(coloros.len(), 29);
+        assert_eq!(
+            sealed_business_slices(&coloros),
+            Some((&coloros[5..13], &coloros[13..]))
+        );
+        // One byte short of the GCM tag must be refused, not sliced.
+        assert_eq!(sealed_business_slices(&coloros[..28]), None);
+        // The historical panic: a 12-byte frame with the marker at index 4.
+        assert_eq!(sealed_business_slices(&coloros[..12]), None);
+
+        // Legacy DBS layout: transport, flags, seed, ciphertext.
+        let mut legacy = vec![0u8; 2];
+        legacy.push(0x04);
+        legacy.extend_from_slice(&[0x33; 8]);
+        legacy.extend_from_slice(&[0x44; 16]);
+        assert_eq!(legacy.len(), 27);
+        assert_eq!(
+            sealed_business_slices(&legacy),
+            Some((&legacy[3..11], &legacy[11..]))
+        );
+        assert_eq!(sealed_business_slices(&legacy[..26]), None);
+
+        assert_eq!(sealed_business_slices(&[]), None);
+        assert_eq!(sealed_business_slices(&[0x00, 0x00, 0x01]), None);
     }
 
     #[test]
@@ -6223,6 +6258,19 @@ mod tests {
             }
         ));
         assert!(!accepts_business_session(777, &peer_sessions, confirmed));
+    }
+
+    #[test]
+    fn duplicate_sequence_check_is_wrap_safe() {
+        assert!(is_duplicate_seq(7, 7));
+        assert!(is_duplicate_seq(6, 7));
+        assert!(!is_duplicate_seq(8, 7));
+        assert!(
+            !is_duplicate_seq(0, 65535),
+            "a wrapped counter must not look like a duplicate"
+        );
+        assert!(is_duplicate_seq(65535, 65535));
+        assert!(!is_duplicate_seq(1, 65535));
     }
 
     #[test]
