@@ -48,6 +48,14 @@ async fn main() -> Result<(), Error> {
         servers.spawn(rc_server.run());
         info!("IPC runtime directory: {}", directory.path().display());
     }
+    if let Ok(address) = std::env::var("OPLUS_BRIDGE_LISTEN") {
+        let listener = TcpListener::bind(&address).await?;
+        info!("Windows bridge listening on {address}");
+        servers.spawn(async move {
+            oplus_connect_daemon::notification::bridge::serve(listener).await;
+            Ok(())
+        });
+    }
     for listener in control {
         let state = state.clone();
         servers.spawn(async move {

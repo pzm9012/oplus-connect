@@ -7,5 +7,6 @@
 //! `icdfAddNotification`. [`oaf`] runs that subscription over the authenticated
 //! panta session and [`proto`] decodes the generated-message fields.
 
+pub mod bridge;
 pub mod oaf;
 pub mod proto;
