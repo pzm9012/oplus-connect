@@ -48,6 +48,9 @@ const GRPC_PREFIX_SIZE: usize = 5;
 const MAX_RPC_MESSAGES: usize = 256;
 /// Concurrent request streams accepted from the phone per route.
 const MAX_INBOUND_STREAMS: usize = 16;
+/// Streams that never reach half-close are evicted after this long once the
+/// inbound limit is hit, so an aborted RPC cannot block the route forever.
+const INBOUND_STREAM_TTL: Duration = Duration::from_secs(30);
 /// A platform clipboard write slower than this is worth a log line.
 const SLOW_WRITE_WARNING: Duration = Duration::from_secs(2);
 
@@ -644,13 +647,15 @@ impl RouteContext {
                 preview
             );
         }
-        let event = serde_json::json!({
-            "event": "clipboard_callback",
-            "type": "text",
-            "source": "remote",
-            "content": text.as_str(),
-        });
-        if let Some(broadcaster) = &self.broadcaster {
+        // A repeat of text the local clipboard already holds must not wake GUI
+        // and IPC subscribers again on every Ready poll.
+        if !already_local && let Some(broadcaster) = &self.broadcaster {
+            let event = serde_json::json!({
+                "event": "clipboard_callback",
+                "type": "text",
+                "source": "remote",
+                "content": text.as_str(),
+            });
             broadcaster(&event.to_string());
         }
         self.events
@@ -684,6 +689,8 @@ const ICDF_CMD_HEAD: u8 = 0x07;
 const ICDF_CMD_DATA: u8 = 0x08;
 /// Client → server: half-close, the request side is done.
 const ICDF_CMD_HALF_CLOSE: u8 = 0x09;
+/// Client → server: abandon the stream; it will never be half-closed.
+const ICDF_CMD_CANCEL: u8 = 0x0a;
 /// Server → client: response head.
 const ICDF_CMD_PEER_HEAD: u8 = 0x01;
 /// Server → client: response body chunk, laid out like [`ICDF_CMD_DATA`].
@@ -749,6 +756,7 @@ async fn write_icdf_command(
 struct IcdfServerStream {
     method: String,
     payload: Vec<u8>,
+    started: std::time::Instant,
 }
 
 /// Extracts the method name from a `head` body: BE32 length + bytes.
@@ -911,6 +919,11 @@ async fn run_icdf_server(
                     match frame.frame_type {
                         ICDF_CMD_HEAD => {
                             if streams.len() >= MAX_INBOUND_STREAMS {
+                                streams.retain(|_, stream| {
+                                    stream.started.elapsed() < INBOUND_STREAM_TTL
+                                });
+                            }
+                            if streams.len() >= MAX_INBOUND_STREAMS {
                                 warn!(
                                     "clipboard[{session_id}] ICDF stream limit reached, \
                                      dropping stream={}",
@@ -924,6 +937,7 @@ async fn run_icdf_server(
                                 IcdfServerStream {
                                     method,
                                     payload: Vec::new(),
+                                    started: std::time::Instant::now(),
                                 },
                             );
                         }
@@ -941,6 +955,9 @@ async fn run_icdf_server(
                                     streams.remove(&frame.stream_id);
                                 }
                             }
+                        }
+                        ICDF_CMD_CANCEL => {
+                            streams.remove(&frame.stream_id);
                         }
                         ICDF_CMD_HALF_CLOSE => {
                             let Some(stream) = streams.remove(&frame.stream_id) else {
@@ -1547,6 +1564,49 @@ mod tests {
 
         drop(inbound);
         drain.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_stream_frees_the_inbound_slot() {
+        let (inbound, inbound_rx) = mpsc::channel(8);
+        let (outbound, _outbound_rx) = mpsc::channel::<GrpcOutput>(8);
+        let (events, mut events_rx) = mpsc::channel(8);
+        let server = tokio::spawn(OafGrpcRoute::start_server(
+            inbound_rx, outbound, events, None, 77,
+        ));
+
+        // Fill every inbound slot with a stream that is never half-closed, then
+        // cancel one. Without the cancel (or the TTL eviction) the copy below
+        // would be dropped and the event would never arrive.
+        let mut heads = Vec::new();
+        for stream in 1..=16 {
+            heads.extend(frame(
+                stream,
+                ICDF_CMD_HEAD,
+                &icdf_head_body("ClipBoardService/copyToClip", &[], ""),
+            ));
+        }
+        inbound.send(heads).await.unwrap();
+        inbound.send(frame(1, ICDF_CMD_CANCEL, &[])).await.unwrap();
+        inbound
+            .send(copy_to_clip_frames(
+                17,
+                &ClipData::from_text("after").encode(),
+            ))
+            .await
+            .unwrap();
+
+        let event = timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event,
+            GrpcEvent::RemoteText { text, .. } if text.as_str() == "after"
+        ));
+
+        drop(inbound);
         let _ = server.await;
     }
 }
