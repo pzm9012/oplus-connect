@@ -172,6 +172,7 @@ struct ConfirmedBusinessSessions {
     local: (u16, bool),
     oshare: (u16, bool),
     clipboard: (u16, bool),
+    notification: (u16, bool),
 }
 
 fn accepts_business_session(
@@ -183,7 +184,8 @@ fn accepts_business_session(
         && (peer_sessions.contains(&session)
             || (session == confirmed.local.0 && confirmed.local.1)
             || (session == confirmed.oshare.0 && confirmed.oshare.1)
-            || (session == confirmed.clipboard.0 && confirmed.clipboard.1))
+            || (session == confirmed.clipboard.0 && confirmed.clipboard.1)
+            || (session == confirmed.notification.0 && confirmed.notification.1))
 }
 
 fn configured_session(name: &str) -> Option<u16> {
@@ -3869,6 +3871,7 @@ async fn run_session<F, Fut>(
                             local: (local_session, local_session_confirmed),
                             oshare: (oshare_session, oshare_session_confirmed),
                             clipboard: (clipboard_session, clipboard_session_confirmed),
+                            notification: (notification_session, notification_session_confirmed),
                         },
                     )
                 });
@@ -6565,8 +6568,9 @@ mod tests {
             local: (862, true),
             oshare: (817, true),
             clipboard: (701, true),
+            notification: (555, true),
         };
-        for session in [323, 862, 817, 701] {
+        for session in [323, 862, 817, 701, 555] {
             assert!(accepts_business_session(session, &peer_sessions, confirmed));
         }
         assert!(!accepts_business_session(
@@ -6582,6 +6586,14 @@ mod tests {
             &peer_sessions,
             ConfirmedBusinessSessions {
                 clipboard: (701, false),
+                ..confirmed
+            }
+        ));
+        assert!(!accepts_business_session(
+            555,
+            &peer_sessions,
+            ConfirmedBusinessSessions {
+                notification: (555, false),
                 ..confirmed
             }
         ));
