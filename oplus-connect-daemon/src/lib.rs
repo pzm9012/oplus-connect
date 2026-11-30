@@ -5,6 +5,7 @@ pub mod expand_cast;
 pub mod kms;
 pub mod net_utils;
 pub mod notification;
+pub mod onet;
 pub mod panta;
 pub mod platform;
 pub mod probe;
